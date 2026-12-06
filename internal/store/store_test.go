@@ -1,0 +1,171 @@
+package store
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func writeTestFile(t *testing.T, root, rel, content string) {
+	t.Helper()
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStoreSyncHygieneDisambiguationBilingualSearchAndSlicing(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+
+	// Active canonical spec
+	activeSpec := `---
+title: 인증 프로토콜
+status: active
+type: decision-memo
+tags: [auth, backend]
+---
+# 개요
+우리 팀의 핵심 인증 설계 문서입니다. [[주간회의]]에서 확정되었습니다.
+
+## 토큰 갱신
+Refresh token rotation policy with 15-minute expiry.
+
+## 대용량 로그
+` + strings.Repeat("로그 라인 테스트 데이터입니다. 반복되는 긴 내용으로 토큰 상한을 테스트합니다.\n", 120)
+
+	writeTestFile(t, root, "team/auth.md", activeSpec)
+	// Exact duplicate inside archive/backup folder
+	writeTestFile(t, root, "team/_보관/2026-11-17/auth.md", activeSpec)
+	// Active meeting doc + archived same-stem doc (ambiguous wikilink test)
+	writeTestFile(t, root, "team/주간회의.md", "---\nstatus: active\ntype: log\n---\n# 주간회의\n사업기획팀과 인증 이슈 논의.\n")
+	writeTestFile(t, root, "backup/주간회의.md", "---\nstatus: archived\n---\n# 구버전 회의\n오래된 내용.\n")
+
+	st, err := Open(root, OpenOptions{ExplicitDB: dbPath})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	// 1. Initial sync
+	stats, err := st.Sync(false)
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if stats.Added != 4 || stats.Rev != 1 {
+		t.Fatalf("unexpected initial sync stats: %+v", stats)
+	}
+
+	// 2. Fast no-op incremental sync
+	stats2, err := st.Sync(false)
+	if err != nil {
+		t.Fatalf("second sync: %v", err)
+	}
+	if stats2.Added != 0 || stats2.Modified != 0 || stats2.Unchanged != 4 {
+		t.Fatalf("expected all unchanged on second sync, got %+v", stats2)
+	}
+
+	// 3. Audit hygiene: archive + duplicate detected
+	audit, err := st.Audit(5)
+	if err != nil {
+		t.Fatalf("audit: %v", err)
+	}
+	if audit.ActiveDocs != 2 || audit.ArchiveDocs != 2 || audit.DuplicateDocs != 1 {
+		t.Fatalf("unexpected audit counts: active=%d archive=%d dup=%d", audit.ActiveDocs, audit.ArchiveDocs, audit.DuplicateDocs)
+	}
+
+	// 4. Ambiguous wikilink [[주간회의]] must resolve to active team/주간회의.md, NOT backup/주간회의.md
+	links, err := st.Links("team/auth.md", 1, false, 15)
+	if err != nil {
+		t.Fatalf("links: %v", err)
+	}
+	if len(links.Outgoing) != 1 || links.Outgoing[0].RelPath != "team/주간회의.md" {
+		t.Fatalf("wikilink disambiguation failed: %+v", links.Outgoing)
+	}
+
+	// 5. Bilingual search: 3+ char Korean compound, 2-char Korean mid-word ("회의"), English ("rotation"), and frontmatter facet
+	for _, tc := range []struct {
+		name  string
+		opts  SearchOptions
+		want  string
+	}{
+		{"korean-compound", SearchOptions{Query: "사업기획팀"}, "team/주간회의.md"},
+		{"korean-2char-midword", SearchOptions{Query: "회의"}, "team/주간회의.md"},
+		{"english-word", SearchOptions{Query: "rotation"}, "team/auth.md"},
+		{"facet-only", SearchOptions{Where: map[string]string{"type": "decision-memo"}}, "team/auth.md"},
+	} {
+		res, err := st.Search(tc.opts)
+		if err != nil {
+			t.Fatalf("%s search err: %v", tc.name, err)
+		}
+		if len(res.Hits) == 0 {
+			t.Fatalf("%s: expected >=1 hit, got 0", tc.name)
+		}
+		if res.Hits[0].RelPath != tc.want {
+			t.Fatalf("%s: expected top hit %q, got %q", tc.name, tc.want, res.Hits[0].RelPath)
+		}
+		// Ensure archive/duplicate is excluded by default
+		for _, h := range res.Hits {
+			if h.Tier == "archive" {
+				t.Fatalf("%s: archive doc leaked into default search: %s", tc.name, h.RelPath)
+			}
+		}
+	}
+
+	// 6. Token-capped read + cursor pagination on oversized section
+	rd1, err := st.Read("team/auth.md#대용량-로그", ReadOptions{MaxTokens: 250})
+	if err != nil {
+		t.Fatalf("read section: %v", err)
+	}
+	if !rd1.Truncated || rd1.NextCursor <= rd1.StartLine || rd1.TokensReturned > 260 {
+		t.Fatalf("expected truncated capped read, got: truncated=%v cursor=%d ret=%d", rd1.Truncated, rd1.NextCursor, rd1.TokensReturned)
+	}
+	rd2, err := st.Read("team/auth.md#대용량-로그", ReadOptions{MaxTokens: 250, Cursor: rd1.NextCursor})
+	if err != nil {
+		t.Fatalf("read cursor: %v", err)
+	}
+	if rd2.StartLine != rd1.NextCursor {
+		t.Fatalf("expected cursor resume at L%d, got L%d", rd1.NextCursor, rd2.StartLine)
+	}
+
+	// 7. Incremental modification + revision diff (`changes --since 1`)
+	time.Sleep(15 * time.Millisecond)
+	writeTestFile(t, root, "team/주간회의.md", "---\nstatus: active\ntype: log\n---\n# 주간회의\n사업기획팀과 인증 이슈 논의.\n\n## 신규 안건\n토큰 절감 벤치마크 확정.\n")
+	stats3, err := st.Sync(false)
+	if err != nil {
+		t.Fatalf("third sync: %v", err)
+	}
+	if stats3.Modified != 1 || stats3.Rev != 2 {
+		t.Fatalf("expected 1 modified at rev 2, got %+v", stats3)
+	}
+	chg, err := st.Changes(1, 24, 10, false)
+	if err != nil {
+		t.Fatalf("changes: %v", err)
+	}
+	if chg.Count != 1 || chg.Items[0].RelPath != "team/주간회의.md" {
+		t.Fatalf("unexpected changes: %+v", chg)
+	}
+	foundNewHeading := false
+	for _, h := range chg.Items[0].ChangedHeadings {
+		if h == "+신규 안건" {
+			foundNewHeading = true
+		}
+	}
+	if !foundNewHeading {
+		t.Fatalf("expected +신규 안건 in changed headings, got %+v", chg.Items[0].ChangedHeadings)
+	}
+
+	// 8. Time-based changes (mtime mode) should also succeed cleanly without DB lock
+	chgMtime, err := st.Changes(0, 24, 10, false)
+	if err != nil {
+		t.Fatalf("changes mtime mode: %v", err)
+	}
+	if chgMtime.Count < 2 {
+		t.Fatalf("expected >=2 active recent files in mtime mode, got %d", chgMtime.Count)
+	}
+}

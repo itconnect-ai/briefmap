@@ -1,0 +1,19 @@
+# Binaries
+briefmap
+briefmap.exe
+/bin/
+/dist/
+
+# Local index (if portable --local-index mode is used)
+.briefmap/
+
+# Go test / coverage artifacts
+*.test
+*.out
+coverage.html
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
