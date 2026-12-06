@@ -1,20 +1,27 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/itconnect-ai/briefmap/internal/format"
+	"github.com/itconnect-ai/briefmap/internal/mcp"
 	"github.com/itconnect-ai/briefmap/internal/store"
 	"github.com/itconnect-ai/briefmap/internal/telemetry"
 	"github.com/itconnect-ai/briefmap/internal/tokens"
+	"github.com/itconnect-ai/briefmap/internal/watcher"
 )
 
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 type commonFlags struct {
 	dir        string
@@ -99,10 +106,18 @@ func main() {
 		err = cmdOutline(args)
 	case "read", "cat":
 		err = cmdRead(args)
+	case "patch":
+		err = cmdPatch(args)
 	case "links", "impact":
 		err = cmdLinks(args)
 	case "changes", "recent":
 		err = cmdChanges(args)
+	case "watch":
+		err = cmdWatch(args)
+	case "daemon":
+		err = cmdDaemon(args)
+	case "mcp":
+		err = cmdMCP(args)
 	case "usage":
 		err = cmdUsage(args)
 	case "version", "-v", "--version":
@@ -121,21 +136,27 @@ func main() {
 }
 
 func printHelp() {
-	fmt.Print(`briefmap — Brief map before reading: deterministic document graph & progressive-disclosure CLI for AI agents
+	fmt.Print(`briefmap — Brief map before reading: deterministic document graph, watcher & MCP CLI for AI agents
 
 Usage:
   briefmap <command> [arguments] [flags]
 
-Commands:
+Exploration Commands:
   index                 Build or incrementally update the workspace index
   audit                 Diagnose token bloat, archive/duplicate waste, and link health
   map                   Show compact workspace folder map, hub docs, and recent files
-  search <query>        Hybrid bilingual search (Dual FTS5 + metadata facets + graph rank)
-  outline <doc>         Show frontmatter, heading tree with per-section token sizes, and backlinks
-  read <doc[#slug]>     Read a token-capped section or line slice with cursor pagination
-  links <doc>           Inspect outgoing links, backlinks (edit impact), and 2-hop neighbors
-  changes               Show revision deltas (--since <rev>) or recent edits (--since-hours <N>)
+  search <query>        Hybrid bilingual search (Dual FTS5 + metadata facets + freshness rank)
+  outline <doc>         Show frontmatter, heading tree with est_tokens, newer refs, and backlinks
+  read <doc[#slug]>     Read a token-capped section/slice (--tail for logs, --cursor to paginate)
+  patch <doc[#slug]>    Safely replace or append to a section with --expected-hash conflict check
+  links <doc>           Inspect outgoing links, active backlinks (edit impact), and 2-hop graph
+  changes               Show revision diffs (--since <rev>), git changed sections, or recent files
   usage                 Summarize logged token savings telemetry
+
+Real-Time & Agent Server Commands:
+  watch                 Run foreground file watcher for instant section-level revision tracking
+  daemon <action>       Manage background watcher daemon: start | stop | status
+  mcp                   Start native MCP server (stdio default, or --http 127.0.0.1:7742)
   version               Print version
 
 Common Flags:
@@ -145,11 +166,12 @@ Common Flags:
   --no-sync             Skip auto incremental sync before querying
   --log-usage           Log returned vs baseline tokens to usage.jsonl (or BRIEFMAP_LOG_USAGE=1)
 
-Example Progressive Disclosure Flow:
-  briefmap map --dir ./docs
-  briefmap search "auth flow" --dir ./docs --where status=active
-  briefmap outline specs/auth.md --dir ./docs
-  briefmap read specs/auth.md#token-refresh --dir ./docs --max-tokens 600
+Examples:
+  briefmap search "auth policy" --dir ./docs --where status=active --sort recent
+  briefmap outline logs/updates.md --dir ./docs --tail 10
+  briefmap read logs/updates.md#records --dir ./docs --tail --max-tokens 600
+  briefmap daemon start --dir ./docs
+  briefmap mcp --dir ./docs
 `)
 }
 
@@ -260,13 +282,15 @@ func cmdSearch(args []string) error {
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
 	var cf commonFlags
 	var whereFlags multiStringFlag
-	var tag, dirPrefix string
+	var tag, dirPrefix, sortBy string
 	var includeArchive, includeDups bool
-	var limit, budget int
+	var limit, budget, sinceDays int
 	registerCommonFlags(fs, &cf)
 	fs.Var(&whereFlags, "where", "Frontmatter filter key=value (repeatable)")
 	fs.StringVar(&tag, "tag", "", "Filter by tag")
 	fs.StringVar(&dirPrefix, "dir-prefix", "", "Filter by relative directory prefix")
+	fs.StringVar(&sortBy, "sort", "relevance", "Sort order: relevance or recent")
+	fs.IntVar(&sinceDays, "since-days", 0, "Only include documents modified within last N days")
 	fs.BoolVar(&includeArchive, "include-archive", false, "Include archived/backup documents")
 	fs.BoolVar(&includeDups, "include-dups", false, "Include exact duplicate copies")
 	fs.IntVar(&limit, "limit", 10, "Max hits to return")
@@ -282,8 +306,8 @@ func cmdSearch(args []string) error {
 			whereMap[strings.TrimSpace(k)] = strings.TrimSpace(v)
 		}
 	}
-	if query == "" && len(whereMap) == 0 && tag == "" && dirPrefix == "" {
-		return fmt.Errorf("provide a search query or at least one filter (--where, --tag, --dir-prefix)")
+	if query == "" && len(whereMap) == 0 && tag == "" && dirPrefix == "" && sinceDays <= 0 {
+		return fmt.Errorf("provide a search query or at least one filter (--where, --tag, --dir-prefix, --since-days)")
 	}
 
 	st, _, err := openAndSync(cf, false)
@@ -299,6 +323,8 @@ func cmdSearch(args []string) error {
 		DirPrefix:      dirPrefix,
 		IncludeArchive: includeArchive,
 		IncludeDups:    includeDups,
+		Sort:           sortBy,
+		SinceDays:      sinceDays,
 		Limit:          limit,
 		BudgetTokens:   budget,
 	})
@@ -315,12 +341,15 @@ func cmdOutline(args []string) error {
 	start := time.Now()
 	fs := flag.NewFlagSet("outline", flag.ContinueOnError)
 	var cf commonFlags
+	var tailN, limitN int
 	registerCommonFlags(fs, &cf)
+	fs.IntVar(&tailN, "tail", 0, "Show only the last N sections (ideal for chronological logs)")
+	fs.IntVar(&limitN, "limit", 0, "Show only the first N sections (0 = all)")
 	if err := fs.Parse(reorderArgs(fs, args)); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: briefmap outline <doc>")
+		return fmt.Errorf("usage: briefmap outline <doc> [--tail N]")
 	}
 	target := strings.Join(fs.Args(), " ")
 	st, _, err := openAndSync(cf, false)
@@ -328,7 +357,7 @@ func cmdOutline(args []string) error {
 		return err
 	}
 	defer st.Close()
-	rep, err := st.Outline(target)
+	rep, err := st.OutlineWithOptions(target, store.OutlineOptions{Tail: tailN, Limit: limitN})
 	if err != nil {
 		return err
 	}
@@ -343,18 +372,19 @@ func cmdRead(args []string) error {
 	fs := flag.NewFlagSet("read", flag.ContinueOnError)
 	var cf commonFlags
 	var maxTok, cursor int
-	var shallow bool
+	var tail, shallow bool
 	var linesSpec string
 	registerCommonFlags(fs, &cf)
 	fs.IntVar(&maxTok, "max-tokens", 800, "Maximum tokens to return")
 	fs.IntVar(&cursor, "cursor", 0, "Resume from 1-based line number")
+	fs.BoolVar(&tail, "tail", false, "Read from the bottom/end of the section or file (ideal for logs)")
 	fs.BoolVar(&shallow, "shallow", false, "Read only section direct body without child subsections")
 	fs.StringVar(&linesSpec, "lines", "", "Explicit line slice start:end (e.g. 20:80)")
 	if err := fs.Parse(reorderArgs(fs, args)); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: briefmap read <doc[#slug]> [--max-tokens 800] [--cursor N]")
+		return fmt.Errorf("usage: briefmap read <doc[#slug]> [--max-tokens 800] [--tail] [--cursor N]")
 	}
 	target := strings.Join(fs.Args(), " ")
 
@@ -383,6 +413,7 @@ func cmdRead(args []string) error {
 	res, err := st.Read(target, store.ReadOptions{
 		MaxTokens: maxTok,
 		Cursor:    cursor,
+		Tail:      tail,
 		Shallow:   shallow,
 		StartLine: startLine,
 		EndLine:   endLine,
@@ -393,6 +424,67 @@ func cmdRead(args []string) error {
 	out := format.RenderRead(res, cf.formatMode)
 	fmt.Print(out)
 	maybeLogUsage(st, cf, "read", target, out, res.DocTotalTokens, start)
+	return nil
+}
+
+func cmdPatch(args []string) error {
+	start := time.Now()
+	fs := flag.NewFlagSet("patch", flag.ContinueOnError)
+	var cf commonFlags
+	var expectedHash, mode, content, contentFile string
+	var appendFlag, shallow, force bool
+	registerCommonFlags(fs, &cf)
+	fs.StringVar(&expectedHash, "expected-hash", "", "section_hash from briefmap read (required unless --force)")
+	fs.StringVar(&mode, "mode", "replace", "Patch mode: replace or append")
+	fs.BoolVar(&appendFlag, "append", false, "Shorthand for --mode append")
+	fs.BoolVar(&shallow, "shallow", false, "Only patch direct section body before child subsections")
+	fs.BoolVar(&force, "force", false, "Skip expected-hash verification")
+	fs.StringVar(&content, "content", "", "Content text (if omitted, reads from --file or stdin)")
+	fs.StringVar(&contentFile, "file", "", "Read patch content from a file")
+	if err := fs.Parse(reorderArgs(fs, args)); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: briefmap patch <doc[#slug]> --expected-hash <hash> [--append] --content <text>")
+	}
+	target := strings.Join(fs.Args(), " ")
+	if appendFlag {
+		mode = "append"
+	}
+
+	if content == "" && contentFile != "" {
+		b, err := os.ReadFile(contentFile)
+		if err != nil {
+			return fmt.Errorf("read --file: %w", err)
+		}
+		content = string(b)
+	} else if content == "" {
+		b, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return fmt.Errorf("read stdin: %w", err)
+		}
+		content = string(b)
+	}
+
+	st, _, err := openAndSync(cf, false)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	res, err := st.Patch(store.PatchOptions{
+		Target:       target,
+		ExpectedHash: expectedHash,
+		Mode:         mode,
+		Shallow:      shallow,
+		Content:      content,
+		Force:        force,
+	})
+	if err != nil {
+		return err
+	}
+	out := format.RenderPatch(res, cf.formatMode)
+	fmt.Print(out)
+	maybeLogUsage(st, cf, "patch", target, out, res.OldTokens, start)
 	return nil
 }
 
@@ -460,6 +552,184 @@ func cmdChanges(args []string) error {
 	}
 	maybeLogUsage(st, cf, "changes", rep.SinceLabel, out, baseline, start)
 	return nil
+}
+
+func cmdWatch(args []string) error {
+	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
+	var cf commonFlags
+	var debounceMs int
+	var writeState bool
+	registerCommonFlags(fs, &cf)
+	fs.IntVar(&debounceMs, "debounce-ms", 250, "Debounce window in milliseconds")
+	fs.BoolVar(&writeState, "write-state", true, "Write daemon.json state file while watching")
+	if err := fs.Parse(reorderArgs(fs, args)); err != nil {
+		return err
+	}
+	st, err := store.Open(cf.dir, store.OpenOptions{LocalIndex: cf.localIndex, ExplicitDB: cf.dbPath})
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	return watcher.Run(ctx, st, watcher.Options{
+		Debounce:   time.Duration(debounceMs) * time.Millisecond,
+		WriteState: writeState,
+		OnReady: func(dirs int, rev int64) {
+			fmt.Fprintf(os.Stderr, "[briefmap watch] watching %s (%d dirs, rev:%d)\n", st.RootDir, dirs, rev)
+		},
+		OnSync: func(stats *store.SyncStats, serr error) {
+			if serr != nil {
+				fmt.Fprintf(os.Stderr, "[briefmap watch] error: %v\n", serr)
+				return
+			}
+			if stats.Added > 0 || stats.Modified > 0 || stats.Deleted > 0 {
+				fmt.Fprintf(os.Stderr, "[briefmap watch] rev:%d (+%d ~%d -%d) in %dms\n",
+					stats.Rev, stats.Added, stats.Modified, stats.Deleted, stats.DurationMs)
+			}
+		},
+	})
+}
+
+func cmdDaemon(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: briefmap daemon <start|stop|status> [--dir <path>]")
+	}
+	action := args[0]
+	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	var cf commonFlags
+	registerCommonFlags(fs, &cf)
+	if err := fs.Parse(reorderArgs(fs, args[1:])); err != nil {
+		return err
+	}
+	st, err := store.Open(cf.dir, store.OpenOptions{LocalIndex: cf.localIndex, ExplicitDB: cf.dbPath})
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	switch action {
+	case "start":
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		var extra []string
+		if cf.localIndex {
+			extra = append(extra, "--local-index")
+		}
+		if cf.dbPath != "" {
+			extra = append(extra, "--db", cf.dbPath)
+		}
+		state, started, err := watcher.StartDetached(exe, st, extra)
+		if err != nil {
+			return err
+		}
+		if cf.formatMode == "json" {
+			b, _ := json.MarshalIndent(state, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		}
+		if started {
+			fmt.Printf("DAEMON STARTED: pid=%d | root=%s | rev=%d | dirs=%d\nLOG: %s\n",
+				state.PID, state.RootDir, state.Rev, state.WatchedDirs, watcher.LogPath(st))
+		} else {
+			fmt.Printf("DAEMON ALREADY RUNNING: pid=%d | root=%s | rev=%d | dirs=%d\n",
+				state.PID, state.RootDir, state.Rev, state.WatchedDirs)
+		}
+		return nil
+
+	case "stop":
+		state, stopped, err := watcher.Stop(st)
+		if err != nil {
+			return err
+		}
+		if cf.formatMode == "json" {
+			b, _ := json.MarshalIndent(map[string]any{"stopped": stopped, "state": state}, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		}
+		if stopped {
+			fmt.Printf("DAEMON STOPPED: pid=%d | root=%s\n", state.PID, st.RootDir)
+		} else {
+			fmt.Printf("DAEMON NOT RUNNING: root=%s\n", st.RootDir)
+		}
+		return nil
+
+	case "status":
+		state, alive := watcher.ReadState(st)
+		if cf.formatMode == "json" {
+			b, _ := json.MarshalIndent(map[string]any{"running": alive, "state": state, "current_rev": st.CurrentRev()}, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		}
+		if alive && state != nil {
+			fmt.Printf("DAEMON RUNNING: pid=%d | root=%s | rev=%d | dirs=%d | last_sync=%s\nLOG: %s\n",
+				state.PID, state.RootDir, state.Rev, state.WatchedDirs, state.LastSyncAt, watcher.LogPath(st))
+		} else {
+			fmt.Printf("DAEMON STOPPED: root=%s | current_rev=%d\n", st.RootDir, st.CurrentRev())
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unknown daemon action %q (expected start, stop, or status)", action)
+	}
+}
+
+func cmdMCP(args []string) error {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf commonFlags
+	var httpAddr, authToken string
+	var noWatch bool
+	registerCommonFlags(fs, &cf)
+	fs.StringVar(&httpAddr, "http", "", "Serve Streamable HTTP MCP on address (e.g. 127.0.0.1:7742) instead of stdio")
+	fs.StringVar(&authToken, "token", "", "Optional Bearer auth token for --http mode")
+	fs.BoolVar(&noWatch, "no-watch", false, "Disable embedded background file watcher")
+	if err := fs.Parse(reorderArgs(fs, args)); err != nil {
+		return err
+	}
+
+	st, err := store.Open(cf.dir, store.OpenOptions{LocalIndex: cf.localIndex, ExplicitDB: cf.dbPath})
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	// Ensure initial index is up-to-date before accepting MCP calls
+	if _, err := st.Sync(false); err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// Start embedded real-time watcher unless disabled or external daemon already active
+	if !noWatch {
+		if _, alive := watcher.ReadState(st); !alive {
+			go func() {
+				_ = watcher.Run(ctx, st, watcher.Options{
+					Debounce:   250 * time.Millisecond,
+					WriteState: false,
+				})
+			}()
+		}
+	}
+
+	srv := &mcp.Server{
+		Store:     st,
+		Version:   Version,
+		LogUsage:  cf.logUsage,
+		AutoSync:  noWatch, // If watcher is running, avoid redundant walk per call; still synced on edits
+		AuthToken: authToken,
+	}
+
+	if httpAddr != "" {
+		fmt.Fprintf(os.Stderr, "[briefmap mcp] listening on http://%s/mcp (root=%s, rev=%d)\n", httpAddr, st.RootDir, st.CurrentRev())
+		return srv.ServeHTTP(ctx, httpAddr)
+	}
+	return srv.ServeStdio(ctx, os.Stdin, os.Stdout)
 }
 
 func cmdUsage(args []string) error {

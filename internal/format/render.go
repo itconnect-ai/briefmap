@@ -172,8 +172,12 @@ func RenderSearch(res *store.SearchResult, mode string) string {
 		if h.Tier == "archive" {
 			meta += " [archive]"
 		}
-		fmt.Fprintf(&b, "%d. %s [L%d-%d | sec:%dtok / doc:%dtok | bl:%d | s:%.2f]%s\n",
-			i+1, ref, h.StartLine, h.EndLine, h.SubtreeTokens, h.DocTokens, h.Backlinks, h.Score, meta)
+		modStr := ""
+		if h.Modified != "" {
+			modStr = " | mod:" + h.Modified
+		}
+		fmt.Fprintf(&b, "%d. %s [L%d-%d%s | sec:%dtok / doc:%dtok | bl:%d | s:%.2f]%s\n",
+			i+1, ref, h.StartLine, h.EndLine, modStr, h.SubtreeTokens, h.DocTokens, h.Backlinks, h.Score, meta)
 		if h.Heading != "" && h.Heading != h.Title {
 			fmt.Fprintf(&b, "   H: %s\n", h.Heading)
 		}
@@ -229,7 +233,11 @@ func RenderOutline(rep *store.OutlineReport, mode string) string {
 		fmt.Fprintf(&b, "SUMMARY: %s\n", rep.Summary)
 	}
 
-	b.WriteString("OUTLINE:\n")
+	if rep.TotalSections > len(rep.Sections) {
+		fmt.Fprintf(&b, "OUTLINE (%s %d of %d sections — pass --tail N or --limit 0):\n", rep.SectionsMode, len(rep.Sections), rep.TotalSections)
+	} else {
+		b.WriteString("OUTLINE:\n")
+	}
 	for _, s := range rep.Sections {
 		indent := ""
 		prefix := "·"
@@ -252,6 +260,14 @@ func RenderOutline(rep *store.OutlineReport, mode string) string {
 			}
 			fmt.Fprintf(&b, "  %s  -> %s%s\n", indent, strings.Join(shown, ", "), extra)
 		}
+	}
+
+	if len(rep.NewerRefs) > 0 {
+		parts := make([]string, 0, len(rep.NewerRefs))
+		for _, nr := range rep.NewerRefs {
+			parts = append(parts, fmt.Sprintf("%s (%s)", nr.RelPath, nr.Modified))
+		}
+		fmt.Fprintf(&b, "NEWER_REFS (check if policy changed): %s\n", strings.Join(parts, ", "))
 	}
 
 	if len(rep.Backlinks) > 0 {
@@ -290,8 +306,12 @@ func RenderRead(res *store.ReadResult, mode string) string {
 	if res.DocTotalTokens > 0 {
 		pct = float64(res.TokensSaved) * 100 / float64(res.DocTotalTokens)
 	}
-	fmt.Fprintf(&b, "READ: %s [L%d-%d of L%d | rev:%d | hash:%s | returned:%d tok / doc:%d tok (saved %.1f%%)]\n",
-		ref, res.StartLine, res.EndLine, res.RangeEndLine, res.Rev, res.SectionHash,
+	modeTag := ""
+	if res.Tail {
+		modeTag = " | tail"
+	}
+	fmt.Fprintf(&b, "READ: %s [L%d-%d of L%d%s | rev:%d | hash:%s | returned:%d tok / doc:%d tok (saved %.1f%%)]\n",
+		ref, res.StartLine, res.EndLine, res.RangeEndLine, modeTag, res.Rev, res.SectionHash,
 		res.TokensReturned, res.DocTotalTokens, pct)
 	b.WriteString("---\n")
 	b.WriteString(res.Content)
@@ -299,9 +319,18 @@ func RenderRead(res *store.ReadResult, mode string) string {
 		b.WriteByte('\n')
 	}
 	b.WriteString("---\n")
-	if res.Truncated && res.NextCursor > 0 {
-		fmt.Fprintf(&b, "TRUNCATED: ~%s tok remaining. Continue with: briefmap read %q --cursor %d\n",
-			fmtInt(res.TokensRemaining), ref, res.NextCursor)
+	if res.Truncated {
+		if res.Tail && res.PrevCursor > 0 {
+			fmt.Fprintf(&b, "TRUNCATED (tail): ~%s earlier tok above. Walk backward: briefmap read %q --tail --cursor %d\n",
+				fmtInt(res.TokensRemaining), ref, res.PrevCursor)
+		} else if res.NextCursor > 0 {
+			tailHint := ""
+			if res.TokensRemaining > 1000 {
+				tailHint = " (or add --tail for latest entries)"
+			}
+			fmt.Fprintf(&b, "TRUNCATED: ~%s tok remaining. Continue: briefmap read %q --cursor %d%s\n",
+				fmtInt(res.TokensRemaining), ref, res.NextCursor, tailHint)
+		}
 	}
 	return b.String()
 }
@@ -387,11 +416,38 @@ func RenderChanges(rep *store.ChangesReport, mode string) string {
 		}
 		hdg := ""
 		if len(it.ChangedHeadings) > 0 {
-			hdg = " [" + strings.Join(it.ChangedHeadings, ", ") + "]"
+			srcPrefix := ""
+			if it.ChangeSource == "git" || it.ChangeSource == "revision" {
+				srcPrefix = it.ChangeSource + ":"
+			} else if it.TotalSections > 4 {
+				srcPrefix = fmt.Sprintf("%dsec:", it.TotalSections)
+			}
+			hdg = " [" + srcPrefix + strings.Join(it.ChangedHeadings, ", ") + "]"
 		}
-		fmt.Fprintf(&b, "  %s [%s] %s (~%s tok%s)%s\n", sym, it.Modified, it.RelPath, fmtInt(it.EstTokens), delta, hdg)
+		tailTip := ""
+		if it.EstTokens > 4000 && it.LatestSlug != "" {
+			tailTip = fmt.Sprintf(" (latest:#%s)", it.LatestSlug)
+		}
+		fmt.Fprintf(&b, "  %s [%s] %s (~%s tok%s)%s%s\n", sym, it.Modified, it.RelPath, fmtInt(it.EstTokens), delta, hdg, tailTip)
 	}
 	return b.String()
+}
+
+func RenderPatch(res *store.PatchResult, mode string) string {
+	if mode == "json" {
+		return toJSON(res)
+	}
+	ref := res.RelPath
+	if res.Slug != "" {
+		ref += "#" + res.Slug
+	}
+	sign := "+"
+	if res.DeltaTokens < 0 {
+		sign = ""
+	}
+	return fmt.Sprintf("PATCHED (%s): %s [L%d-%d | rev:%d | hash:%s -> %s | %d -> %d tok (%s%d)]\n",
+		res.Mode, ref, res.StartLine, res.EndLine, res.Rev, res.OldHash, res.NewHash,
+		res.OldTokens, res.NewTokens, sign, res.DeltaTokens)
 }
 
 func RenderUsage(sum *telemetry.Summary, mode string) string {

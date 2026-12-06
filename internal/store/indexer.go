@@ -81,6 +81,16 @@ var archiveStatuses = map[string]bool{
 	"종료":         true,
 }
 
+// IsSkippedDir reports whether a directory basename should be excluded from indexing and watching.
+func IsSkippedDir(name string) bool {
+	return defaultSkipDirs[strings.ToLower(name)]
+}
+
+// IsSupportedExt reports whether a file extension is indexed by briefmap.
+func IsSupportedExt(ext string) bool {
+	return defaultSupportedExts[strings.ToLower(ext)]
+}
+
 // SyncStats reports what happened during an index/sync run.
 type SyncStats struct {
 	Rev        int64         `json:"rev"`

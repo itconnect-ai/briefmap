@@ -116,6 +116,8 @@ type SearchOptions struct {
 	DirPrefix      string
 	IncludeArchive bool
 	IncludeDups    bool
+	Sort           string // "relevance" (default) or "recent"
+	SinceDays      int    // filter documents modified within last N days
 	Limit          int
 	BudgetTokens   int
 }
@@ -132,6 +134,8 @@ type SearchHit struct {
 	SubtreeTokens int     `json:"subtree_tokens"`
 	DocTokens     int     `json:"doc_tokens"`
 	Tier          string  `json:"tier"`
+	Modified      string  `json:"modified"`
+	MtimeNS       int64   `json:"-"`
 	Status        string  `json:"status,omitempty"`
 	DocType       string  `json:"type,omitempty"`
 	Backlinks     int     `json:"backlinks"`
@@ -149,6 +153,19 @@ type SearchResult struct {
 	Hits           []SearchHit `json:"hits"`
 }
 
+// OutlineOptions controls section windowing on large documents.
+type OutlineOptions struct {
+	Tail  int // Show only the last N sections (ideal for chronological logs)
+	Limit int // Show only the first N sections (0 = all)
+}
+
+// NewerRef warns when a newer active document links to this older/draft document.
+type NewerRef struct {
+	RelPath  string `json:"rel_path"`
+	Modified string `json:"modified"`
+	Status   string `json:"status,omitempty"`
+}
+
 // OutlineReport exposes a document's structure and per-section token sizes.
 type OutlineReport struct {
 	RelPath       string            `json:"rel_path"`
@@ -161,7 +178,10 @@ type OutlineReport struct {
 	Summary       string            `json:"summary,omitempty"`
 	Meta          map[string]string `json:"meta,omitempty"`
 	Tags          []string          `json:"tags,omitempty"`
+	TotalSections int               `json:"total_sections"`
+	SectionsMode  string            `json:"sections_mode,omitempty"` // "all", "tail", "head"
 	Sections      []OutlineSection  `json:"sections"`
+	NewerRefs     []NewerRef        `json:"newer_refs,omitempty"`
 	Backlinks     []LinkRef         `json:"backlinks,omitempty"`
 	DuplicateCopy []string          `json:"duplicate_copies,omitempty"`
 }
@@ -193,7 +213,8 @@ type LinkRef struct {
 // ReadOptions controls token-capped section/slice reading.
 type ReadOptions struct {
 	MaxTokens int
-	Cursor    int // 1-based line number to resume from
+	Cursor    int // 1-based line number to resume from (forward in head mode, backward end-line in tail mode)
+	Tail      bool
 	Shallow   bool
 	StartLine int // explicit --lines start
 	EndLine   int // explicit --lines end
@@ -204,8 +225,10 @@ type ReadResult struct {
 	Rev             int64  `json:"rev"`
 	Slug            string `json:"slug,omitempty"`
 	Heading         string `json:"heading,omitempty"`
+	Tail            bool   `json:"tail,omitempty"`
 	StartLine       int    `json:"start_line"`
 	EndLine         int    `json:"end_line"`
+	RangeStartLine  int    `json:"range_start_line"`
 	RangeEndLine    int    `json:"range_end_line"`
 	SectionHash     string `json:"section_hash"`
 	TokensReturned  int    `json:"tokens_returned"`
@@ -214,6 +237,7 @@ type ReadResult struct {
 	TokensSaved     int    `json:"tokens_saved"`
 	Truncated       bool   `json:"truncated"`
 	NextCursor      int    `json:"next_cursor,omitempty"`
+	PrevCursor      int    `json:"prev_cursor,omitempty"`
 	Content         string `json:"content"`
 }
 
@@ -248,6 +272,9 @@ type ChangeEntry struct {
 	DeltaTokens     int      `json:"delta_tokens,omitempty"`
 	Modified        string   `json:"modified"`
 	Tier            string   `json:"tier,omitempty"`
+	TotalSections   int      `json:"total_sections,omitempty"`
+	LatestSlug      string   `json:"latest_slug,omitempty"`
+	ChangeSource    string   `json:"change_source,omitempty"` // "revision", "git", "headings"
 	ChangedHeadings []string `json:"changed_headings,omitempty"`
 }
 
@@ -623,10 +650,12 @@ func (s *Store) Search(opts SearchOptions) (*SearchResult, error) {
 		return res, nil
 	}
 
-	// Hydrate candidate sections with structural metadata, backlink count, and recency boost
+	// Hydrate candidate sections with structural metadata, backlink count, and recency/status signals
 	now := time.Now()
+	cut2d := now.Add(-48 * time.Hour).UnixNano()
 	cut7d := now.Add(-7 * 24 * time.Hour).UnixNano()
 	cut30d := now.Add(-30 * 24 * time.Hour).UnixNano()
+	cut90d := now.Add(-90 * 24 * time.Hour).UnixNano()
 
 	hits := make([]SearchHit, 0, len(cands))
 	for _, c := range cands {
@@ -635,7 +664,9 @@ func (s *Store) Search(opts SearchOptions) (*SearchResult, error) {
 		err := s.DB.QueryRow(`
 			SELECT d.id, d.rel_path, d.title, d.est_tokens, d.tier, d.mtime_ns,
 			       s.slug, s.heading, s.start_line, s.end_line, s.own_tokens, s.subtree_tokens,
-			       (SELECT COUNT(DISTINCT l.src_doc_id) FROM links l WHERE l.dst_doc_id = d.id AND l.resolved = 1),
+			       (SELECT COUNT(DISTINCT CASE WHEN sd.tier = 'active' AND sd.canonical_doc_id IS NULL THEN l.src_doc_id END)
+			        FROM links l LEFT JOIN documents sd ON sd.id = l.src_doc_id
+			        WHERE l.dst_doc_id = d.id AND l.resolved = 1),
 			       COALESCE((SELECT m.value FROM doc_meta m WHERE m.doc_id = d.id AND m.key = 'status' LIMIT 1), ''),
 			       COALESCE((SELECT m.value FROM doc_meta m WHERE m.doc_id = d.id AND m.key = 'type' LIMIT 1), '')
 			FROM sections s
@@ -648,6 +679,8 @@ func (s *Store) Search(opts SearchOptions) (*SearchResult, error) {
 		if err != nil {
 			continue
 		}
+		h.MtimeNS = mtime
+		h.Modified = time.Unix(0, mtime).Format("2006-01-02")
 
 		score := c.rrfScore * 100.0
 		// Structural & hygiene signals
@@ -672,19 +705,18 @@ func (s *Store) Search(opts SearchOptions) (*SearchResult, error) {
 			score += 0.9 * (float64(matchedHeading) / float64(len(qTokens)))
 		}
 		if h.Backlinks > 0 {
-			score += math.Min(0.6, 0.2*math.Log1p(float64(h.Backlinks)))
+			score += math.Min(0.8, 0.25*math.Log1p(float64(h.Backlinks)))
 		}
-		if mtime >= cut7d {
+		if mtime >= cut2d {
+			score += 0.55
+		} else if mtime >= cut7d {
 			score += 0.35
 		} else if mtime >= cut30d {
 			score += 0.15
+		} else if mtime < cut90d {
+			score -= 0.15
 		}
-		switch strings.ToLower(h.Status) {
-		case "active", "approved", "목차", "index":
-			score += 0.25
-		case "draft":
-			score -= 0.05
-		}
+		score += statusScoreDelta(h.Status)
 		if h.Tier == "archive" {
 			score *= 0.45
 		}
@@ -695,6 +727,11 @@ func (s *Store) Search(opts SearchOptions) (*SearchResult, error) {
 	}
 
 	sort.Slice(hits, func(i, j int) bool {
+		if strings.EqualFold(opts.Sort, "recent") {
+			if hits[i].MtimeNS != hits[j].MtimeNS {
+				return hits[i].MtimeNS > hits[j].MtimeNS
+			}
+		}
 		if hits[i].Score != hits[j].Score {
 			return hits[i].Score > hits[j].Score
 		}
@@ -733,8 +770,10 @@ func (s *Store) Search(opts SearchOptions) (*SearchResult, error) {
 
 func (s *Store) browseByFilters(res *SearchResult, opts SearchOptions, filterSQL string, filterArgs []any) (*SearchResult, error) {
 	q := `
-		SELECT d.id, d.rel_path, d.title, d.est_tokens, d.tier, d.summary,
-		       (SELECT COUNT(DISTINCT l.src_doc_id) FROM links l WHERE l.dst_doc_id = d.id AND l.resolved = 1),
+		SELECT d.id, d.rel_path, d.title, d.est_tokens, d.tier, d.mtime_ns, d.summary,
+		       (SELECT COUNT(DISTINCT CASE WHEN sd.tier = 'active' AND sd.canonical_doc_id IS NULL THEN l.src_doc_id END)
+		        FROM links l LEFT JOIN documents sd ON sd.id = l.src_doc_id
+		        WHERE l.dst_doc_id = d.id AND l.resolved = 1),
 		       COALESCE((SELECT m.value FROM doc_meta m WHERE m.doc_id = d.id AND m.key = 'status' LIMIT 1), ''),
 		       COALESCE((SELECT m.value FROM doc_meta m WHERE m.doc_id = d.id AND m.key = 'type' LIMIT 1), '')
 		FROM documents d
@@ -751,9 +790,12 @@ func (s *Store) browseByFilters(res *SearchResult, opts SearchOptions, filterSQL
 	used := 40
 	for rows.Next() {
 		var h SearchHit
-		if err := rows.Scan(&h.DocID, &h.RelPath, &h.Title, &h.DocTokens, &h.Tier, &h.Snippet, &h.Backlinks, &h.Status, &h.DocType); err != nil {
+		var mtime int64
+		if err := rows.Scan(&h.DocID, &h.RelPath, &h.Title, &h.DocTokens, &h.Tier, &mtime, &h.Snippet, &h.Backlinks, &h.Status, &h.DocType); err != nil {
 			continue
 		}
+		h.MtimeNS = mtime
+		h.Modified = time.Unix(0, mtime).Format("2006-01-02")
 		h.OwnTokens = h.DocTokens
 		h.SubtreeTokens = h.DocTokens
 		h.Score = 1.0
@@ -770,6 +812,26 @@ func (s *Store) browseByFilters(res *SearchResult, opts SearchOptions, filterSQL
 	return res, nil
 }
 
+func statusScoreDelta(status string) float64 {
+	st := strings.ToLower(strings.TrimSpace(status))
+	if st == "" {
+		return 0
+	}
+	// Check authoritative/active signals first
+	for _, pos := range []string{"active", "approved", "published", "final", "확정", "최종", "승인", "목차", "index"} {
+		if st == pos || strings.HasPrefix(st, pos) {
+			return 0.85
+		}
+	}
+	// Penalize drafts / tentative / pending documents so active canonical docs win
+	for _, neg := range []string{"draft", "wip", "todo", "가안", "초안", "미개발", "보류", "대기"} {
+		if st == neg || strings.Contains(st, neg) {
+			return -0.65
+		}
+	}
+	return 0
+}
+
 func buildDocFilterSQL(opts SearchOptions) (string, []any) {
 	var clauses []string
 	var args []any
@@ -778,6 +840,11 @@ func buildDocFilterSQL(opts SearchOptions) (string, []any) {
 	}
 	if !opts.IncludeDups {
 		clauses = append(clauses, `AND d.canonical_doc_id IS NULL`)
+	}
+	if opts.SinceDays > 0 {
+		cutoff := time.Now().Add(-time.Duration(opts.SinceDays) * 24 * time.Hour).UnixNano()
+		clauses = append(clauses, `AND d.mtime_ns >= ?`)
+		args = append(args, cutoff)
 	}
 	if opts.DirPrefix != "" {
 		pref := strings.Trim(strings.ReplaceAll(opts.DirPrefix, "\\", "/"), "/")
@@ -837,6 +904,11 @@ func (s *Store) ResolveDoc(ref string) (int64, string, error) {
 
 // Outline returns frontmatter metadata, hierarchical heading tree with token sizes, and backlinks.
 func (s *Store) Outline(docRef string) (*OutlineReport, error) {
+	return s.OutlineWithOptions(docRef, OutlineOptions{})
+}
+
+// OutlineWithOptions returns a document outline with optional head/tail section windowing and staleness hints.
+func (s *Store) OutlineWithOptions(docRef string, opts OutlineOptions) (*OutlineReport, error) {
 	docID, _, err := s.ResolveDoc(docRef)
 	if err != nil {
 		return nil, err
@@ -918,21 +990,65 @@ func (s *Store) Outline(docRef string) (*OutlineReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	var allSections []OutlineSection
 	for srows.Next() {
 		var sec OutlineSection
 		if err := srows.Scan(&sec.Ord, &sec.Slug, &sec.Heading, &sec.Level, &sec.StartLine, &sec.EndLine, &sec.OwnTokens, &sec.SubtreeTokens, &sec.SectionHash); err == nil {
 			if ls := secLinks[sec.Ord]; len(ls) > 0 {
 				sec.OutLinks = dedupStrings(ls)
 			}
-			rep.Sections = append(rep.Sections, sec)
+			allSections = append(allSections, sec)
 		}
 	}
 	srows.Close()
+
+	rep.TotalSections = len(allSections)
+	rep.SectionsMode = "all"
+	if opts.Tail > 0 && len(allSections) > opts.Tail {
+		rep.Sections = allSections[len(allSections)-opts.Tail:]
+		rep.SectionsMode = "tail"
+	} else if opts.Limit > 0 && len(allSections) > opts.Limit {
+		rep.Sections = allSections[:opts.Limit]
+		rep.SectionsMode = "head"
+	} else {
+		rep.Sections = allSections
+	}
+
+	// Warn if newer active documents reference this document (useful for checking if draft/spec was superseded)
+	rep.NewerRefs = s.loadNewerBacklinks(docID, mtime, 3)
 
 	// Incoming active backlinks
 	rep.Backlinks = s.loadBacklinks(docID, 25, false)
 	rep.DuplicateCopy = s.loadDuplicatePaths(docID, contentHash)
 	return &rep, nil
+}
+
+func (s *Store) loadNewerBacklinks(docID int64, docMtimeNS int64, limit int) []NewerRef {
+	threshold := docMtimeNS + int64(24*time.Hour)
+	rows, err := s.DB.Query(`
+		SELECT DISTINCT d.rel_path, d.mtime_ns,
+		       COALESCE((SELECT m.value FROM doc_meta m WHERE m.doc_id = d.id AND m.key = 'status' LIMIT 1), '')
+		FROM links l
+		JOIN documents d ON d.id = l.src_doc_id
+		WHERE l.dst_doc_id = ? AND l.resolved = 1
+		  AND d.tier = 'active' AND d.canonical_doc_id IS NULL
+		  AND d.mtime_ns > ?
+		ORDER BY d.mtime_ns DESC
+		LIMIT ?`, docID, threshold, limit)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []NewerRef
+	for rows.Next() {
+		var nr NewerRef
+		var mt int64
+		if err := rows.Scan(&nr.RelPath, &mt, &nr.Status); err == nil {
+			nr.Modified = time.Unix(0, mt).Format("2006-01-02")
+			out = append(out, nr)
+		}
+	}
+	return out
 }
 
 // Read returns a token-capped exact section or line slice from disk with cursor pagination.
@@ -1022,42 +1138,98 @@ func (s *Store) Read(target string, opts ReadOptions) (*ReadResult, error) {
 		rangeEnd = len(lines)
 	}
 
-	actualStart := rangeStart
-	if opts.Cursor > actualStart && opts.Cursor <= rangeEnd {
-		actualStart = opts.Cursor
-	}
-
 	var picked []string
 	tokAcc := 0
-	actualEnd := actualStart - 1
+	actualStart := rangeStart
+	actualEnd := rangeEnd
 	truncated := false
+	nextCursor := 0
+	prevCursor := 0
+	remainingTok := 0
 
-	for ln := actualStart; ln <= rangeEnd; ln++ {
-		line := lines[ln-1]
-		lt := tokens.Estimate(line) + 1
-		if len(picked) > 0 && tokAcc+lt > opts.MaxTokens {
-			truncated = true
-			break
+	if opts.Tail {
+		// Bottom-up reading: collect lines from end backwards up to MaxTokens, then restore natural order
+		tailEnd := rangeEnd
+		if opts.Cursor > 0 && opts.Cursor >= rangeStart && opts.Cursor < rangeEnd {
+			tailEnd = opts.Cursor
 		}
-		if len(picked) == 0 && lt > opts.MaxTokens {
-			// Single giant line (e.g. minified JSON): safely truncate runes to honor budget
-			maxChars := opts.MaxTokens * 2
-			if maxChars < 200 {
-				maxChars = 200
+		var revPicked []string
+		firstLn := tailEnd + 1
+		for ln := tailEnd; ln >= rangeStart; ln-- {
+			line := lines[ln-1]
+			lt := tokens.Estimate(line) + 1
+			if len(revPicked) > 0 && tokAcc+lt > opts.MaxTokens {
+				truncated = true
+				break
 			}
-			line = tokens.TruncateRunes(line, maxChars)
-			lt = tokens.Estimate(line)
+			if len(revPicked) == 0 && lt > opts.MaxTokens {
+				maxChars := opts.MaxTokens * 2
+				if maxChars < 200 {
+					maxChars = 200
+				}
+				line = tokens.TruncateRunes(line, maxChars)
+				lt = tokens.Estimate(line)
+				revPicked = append(revPicked, line)
+				tokAcc += lt
+				firstLn = ln
+				if ln > rangeStart {
+					truncated = true
+				}
+				break
+			}
+			revPicked = append(revPicked, line)
+			tokAcc += lt
+			firstLn = ln
+		}
+		// Reverse back to top-to-bottom order
+		picked = make([]string, len(revPicked))
+		for i := range revPicked {
+			picked[i] = revPicked[len(revPicked)-1-i]
+		}
+		actualStart = firstLn
+		actualEnd = tailEnd
+		if truncated && actualStart > rangeStart {
+			prevCursor = actualStart - 1
+			remainingTok = tokens.Estimate(strings.Join(lines[rangeStart-1:actualStart-1], "\n"))
+		}
+	} else {
+		actualStart = rangeStart
+		if opts.Cursor > actualStart && opts.Cursor <= rangeEnd {
+			actualStart = opts.Cursor
+		}
+		actualEnd = actualStart - 1
+
+		for ln := actualStart; ln <= rangeEnd; ln++ {
+			line := lines[ln-1]
+			lt := tokens.Estimate(line) + 1
+			if len(picked) > 0 && tokAcc+lt > opts.MaxTokens {
+				truncated = true
+				break
+			}
+			if len(picked) == 0 && lt > opts.MaxTokens {
+				// Single giant line (e.g. minified JSON): safely truncate runes to honor budget
+				maxChars := opts.MaxTokens * 2
+				if maxChars < 200 {
+					maxChars = 200
+				}
+				line = tokens.TruncateRunes(line, maxChars)
+				lt = tokens.Estimate(line)
+				picked = append(picked, line)
+				tokAcc += lt
+				actualEnd = ln
+				if ln < rangeEnd {
+					truncated = true
+				}
+				break
+			}
 			picked = append(picked, line)
 			tokAcc += lt
 			actualEnd = ln
-			if ln < rangeEnd {
-				truncated = true
-			}
-			break
 		}
-		picked = append(picked, line)
-		tokAcc += lt
-		actualEnd = ln
+		if truncated && actualEnd < rangeEnd {
+			nextCursor = actualEnd + 1
+			remainingTok = tokens.Estimate(strings.Join(lines[actualEnd:rangeEnd], "\n"))
+		}
 	}
 
 	content := strings.Join(picked, "\n")
@@ -1065,13 +1237,6 @@ func (s *Store) Read(target string, opts ReadOptions) (*ReadResult, error) {
 	if secHash == "" {
 		h := sha256.Sum256([]byte(content))
 		secHash = hex.EncodeToString(h[:8])
-	}
-
-	remainingTok := 0
-	nextCursor := 0
-	if truncated && actualEnd < rangeEnd {
-		nextCursor = actualEnd + 1
-		remainingTok = tokens.Estimate(strings.Join(lines[actualEnd:rangeEnd], "\n"))
 	}
 
 	saved := docTotalTok - tokReturned
@@ -1084,8 +1249,10 @@ func (s *Store) Read(target string, opts ReadOptions) (*ReadResult, error) {
 		Rev:             docRev,
 		Slug:            matchedSlug,
 		Heading:         heading,
+		Tail:            opts.Tail,
 		StartLine:       actualStart,
 		EndLine:         actualEnd,
+		RangeStartLine:  rangeStart,
 		RangeEndLine:    rangeEnd,
 		SectionHash:     secHash,
 		TokensReturned:  tokReturned,
@@ -1094,6 +1261,7 @@ func (s *Store) Read(target string, opts ReadOptions) (*ReadResult, error) {
 		TokensSaved:     saved,
 		Truncated:       truncated,
 		NextCursor:      nextCursor,
+		PrevCursor:      prevCursor,
 		Content:         content,
 	}, nil
 }
@@ -1314,14 +1482,41 @@ func (s *Store) Changes(sinceRev int64, sinceHours int, limit int, includeArchiv
 	}
 	rows.Close()
 
+	cutoffUnix := time.Now().Add(-time.Duration(sinceHours) * time.Hour).Unix()
+	gitCache := map[string]string{}
+
 	for _, r := range recentRows {
-		headings := s.topHeadingsForDoc(r.did, 4)
+		spans := s.sectionSpansForDoc(r.did)
+		totalSec := len(spans)
+		latestSlug := ""
+		if totalSec > 0 {
+			latestSlug = spans[totalSec-1].slug
+		}
+
+		// 1) Prefer recorded watcher/sync revision section diffs in this window
+		headings, src := s.recentRevisionHeadings(r.rp, cutoffUnix), "revision"
+		// 2) Fall back to git diff / last commit hunk-to-section mapping if inside a git repo
+		if len(headings) == 0 {
+			headings = detectGitChangedSections(s.RootDir, r.rp, spans, gitCache)
+			if len(headings) > 0 {
+				src = "git"
+			}
+		}
+		// 3) Fall back to head + tail headings so chronological logs expose their latest sections
+		if len(headings) == 0 {
+			headings = summarizeHeadAndTailHeadings(spans)
+			src = "headings"
+		}
+
 		rep.Items = append(rep.Items, ChangeEntry{
 			RelPath:         r.rp,
 			Action:          "recent",
 			EstTokens:       r.tok,
 			Modified:        time.Unix(0, r.mtime).Format("2006-01-02 15:04"),
 			Tier:            r.tier,
+			TotalSections:   totalSec,
+			LatestSlug:      latestSlug,
+			ChangeSource:    src,
 			ChangedHeadings: headings,
 		})
 	}
@@ -1329,19 +1524,59 @@ func (s *Store) Changes(sinceRev int64, sinceHours int, limit int, includeArchiv
 	return rep, nil
 }
 
-func (s *Store) topHeadingsForDoc(docID int64, limit int) []string {
-	rows, err := s.DB.Query(`SELECT heading FROM sections WHERE doc_id = ? AND level > 0 ORDER BY ord ASC LIMIT ?`, docID, limit)
+func (s *Store) sectionSpansForDoc(docID int64) []sectionSpan {
+	rows, err := s.DB.Query(`SELECT slug, heading, start_line, body_end_line, end_line FROM sections WHERE doc_id = ? ORDER BY ord ASC`, docID)
 	if err != nil {
 		return nil
 	}
 	defer rows.Close()
-	var out []string
+	var out []sectionSpan
 	for rows.Next() {
-		var h string
-		if err := rows.Scan(&h); err == nil {
-			out = append(out, h)
+		var sp sectionSpan
+		if err := rows.Scan(&sp.slug, &sp.heading, &sp.startLine, &sp.bodyEndLine, &sp.endLine); err == nil {
+			out = append(out, sp)
 		}
 	}
+	return out
+}
+
+func (s *Store) recentRevisionHeadings(relPath string, sinceUnix int64) []string {
+	rows, err := s.DB.Query(`SELECT changed_headings FROM revisions WHERE rel_path = ? AND ts_unix >= ? ORDER BY id DESC LIMIT 10`, relPath, sinceUnix)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var merged []string
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err == nil {
+			var arr []string
+			if json.Unmarshal([]byte(raw), &arr) == nil {
+				merged = append(merged, arr...)
+			}
+		}
+	}
+	merged = dedupStrings(merged)
+	if len(merged) > 6 {
+		merged = merged[:6]
+	}
+	return merged
+}
+
+func summarizeHeadAndTailHeadings(spans []sectionSpan) []string {
+	var named []string
+	for _, sp := range spans {
+		if sp.heading != "" && sp.heading != "(intro)" && sp.heading != "(empty)" {
+			named = append(named, sp.heading)
+		}
+	}
+	if len(named) <= 4 {
+		return named
+	}
+	// Show first heading + ellipsis + last 3 (newest) headings so chronological logs highlight latest entries
+	out := make([]string, 0, 5)
+	out = append(out, named[0], "...")
+	out = append(out, named[len(named)-3:]...)
 	return out
 }
 

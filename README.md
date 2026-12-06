@@ -1,9 +1,11 @@
 # briefmap
 
-> **A brief map before reading.** Zero-config, deterministic document graph and progressive-disclosure CLI that cuts AI agent context token usage by **90%+** on any local folder.
+> **A brief map before reading.** Zero-config, deterministic document graph, real-time file watcher, and native MCP server/CLI that cuts AI agent context token usage by **90%+** on any local folder.
 
 [![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Release](https://img.shields.io/badge/Version-v0.2.0-blue)](#roadmap)
 [![Zero CGO](https://img.shields.io/badge/Dependencies-Single%20Static%20Binary-2ea44f)](#installation)
+[![MCP](https://img.shields.io/badge/MCP-stdio%20%26%20HTTP-purple)](#mcp-server-setup)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 [English](README.md) · [한국어](README.ko.md)
@@ -15,53 +17,57 @@
 When humans and multiple AI agents collaborate inside a shared folder of Markdown notes, specs, meeting logs, or an Obsidian vault, files accumulate every day. Agents that rely on `grep` + full-file reads quickly hit a wall:
 
 - **Context explosion**: Reading a 50k–80k token log file or 10 full documents just to verify one policy or decision.
-- **Archive & duplicate noise**: Old backups, archived folders, and duplicate snapshots pollute search results and cause conflicting answers.
+- **Chronological log trap**: Reading append-only logs from line 1 returns months-old closed entries instead of today's updates.
+- **Archive & draft pollution**: Outdated backups, archived folders, and stale drafts crowd out active decisions.
 - **Heavy RAG friction**: Multi-GB local embedding models and LLM-based indexers stall or burn API budget when bots edit dozens of files daily.
 
-**`briefmap`** turns **any local directory** into a fast, token-budgeted knowledge graph with **zero external APIs, zero embedding models, and zero folder pollution**.
+**`briefmap`** turns **any local directory** into a fast, token-budgeted knowledge workspace with **zero external APIs, zero embedding models, and zero folder pollution**.
 
 ```text
-[1] briefmap map / changes  ──▶ Orient on active folders, hub docs & recent edits (~250 tok)
+[1] briefmap map / changes  ──▶ Orient on active folders, hub docs & changed sections (~250 tok)
          │
-[2] briefmap search "<q>"   ──▶ Dual FTS5 (EN + CJK) + YAML facets, snippets only (~300–600 tok)
+[2] briefmap search "<q>"   ──▶ Dual FTS5 (EN + CJK) + YAML facets + mod dates (~300–600 tok)
          │
-[3] briefmap outline <doc>  ──▶ Frontmatter + heading tree + per-section est_tokens (~200 tok)
+[3] briefmap outline <doc>  ──▶ Frontmatter + headings + est_tokens + NEWER_REFS (~200 tok)
          │
-[4] briefmap read <doc#sec> ──▶ Exact section slice with hard --max-tokens & --cursor (~300–800 tok)
+[4] briefmap read <doc#sec> ──▶ Token-capped slice (--tail for logs, --cursor to walk) (~300–800 tok)
          │
-[5] briefmap links <doc>    ──▶ Active backlinks & 2-hop impact before editing (~250 tok)
+[5] briefmap links / patch  ──▶ Active backlink impact & hash-verified safe section edits (~250 tok)
 ```
 
 ---
 
 ## Key Capabilities
 
-- **Standalone & App-Agnostic**: Works on any project `docs/` folder, plain Markdown/text directory, or Obsidian vault (`[[wikilinks]]`, `![[embeds]]`, YAML frontmatter, `#tags`). No Obsidian plugin or running app required.
+- **Standalone & App-Agnostic**: Works on any project `docs/` folder, plain Markdown/text directory, or Obsidian vault (`[[wikilinks]]`, `![[embeds]]`, YAML frontmatter, `#tags`). No Obsidian plugin required.
 - **Deterministic Structural Graph (Zero LLM at Index Time)**: Parses directory trees, heading hierarchies, frontmatter facets, links, and tags into SQLite WAL in milliseconds. Automatically chunks headingless files and truncates giant raw JSON/CSV datasets to previews.
-- **Bilingual English + CJK/Korean Search Out of the Box**: Combines SQLite FTS5 `unicode61` (English word/prefix BM25) + `trigram` (Korean/CJK compound nouns & substrings) + 2-character CJK fallback, fused with Reciprocal Rank Fusion (RRF), backlink authority, and recency weighting.
-- **Automatic Multi-Agent Hygiene**:
-  - Separates archive/backup paths and `status: archived` documents from default search (opt in with `--include-archive`).
-  - Deduplicates identical files by SHA-256 content hash, keeping the active canonical copy.
-  - Disambiguates duplicate `[[wikilink]]` filenames deterministically (active → canonical → closest folder → newest).
-  - Enforces `--max-tokens` ceilings on `read` so oversized sections never blow your context window.
-- **Zero Folder Pollution**: Index files live outside your workspace in the OS cache directory (`~/.cache/briefmap/` or `%LOCALAPPDATA%\briefmap\`), avoiding Git noise and cloud-sync (Obsidian Sync, Dropbox, OneDrive) SQLite lock corruption.
-- **Built-In Token Telemetry**: Track actual returned tokens vs. full-document baseline tokens across real bot turns with `BRIEFMAP_LOG_USAGE=1`.
+- **Bilingual English + CJK/Korean Search Out of the Box**: Combines SQLite FTS5 `unicode61` (English word/prefix BM25) + `trigram` (Korean/CJK compound nouns & substrings) + 2-character CJK fallback, fused via RRF with backlink authority, recency, and `active` vs. `draft` status weighting.
+- **Chronological Log & Freshness Intelligence (v0.2)**:
+  - `read --tail` reads the **latest entries** from the end of a section/file with `--cursor` backward pagination.
+  - `outline --tail N` exposes the newest headings of long ledgers, plus `NEWER_REFS` warnings when newer active docs link to an older spec/draft.
+  - `changes` reports exact section diffs from the background watcher (`revision:`), falls back to `git diff` hunk-to-section mapping (`git:`), or surfaces head+tail headings with `latest:#slug`.
+- **Background Watcher Daemon & Native MCP Server (v0.2)**:
+  - `briefmap daemon start|stop|status` runs a lightweight detached cross-platform file watcher (`fsnotify` + debounced incremental sync) recording exact section-level revisions in real time.
+  - `briefmap mcp` exposes 8 Progressive Disclosure tools (`briefmap_*`) over `stdio` (with an embedded watcher) or Streamable HTTP (`--http 127.0.0.1:7742`).
+  - `briefmap patch` / `briefmap_patch` applies optimistic-concurrency section edits (`replace` or `append`) verified against `section_hash` to prevent multi-agent overwrites.
+- **Zero Folder Pollution**: Index and daemon files live outside your workspace in OS cache (`~/.cache/briefmap/` or `%LOCALAPPDATA%\briefmap\`), avoiding Git noise and cloud-sync (Obsidian Sync, Dropbox, OneDrive) SQLite corruption.
 
 ---
 
 ## Measured Benchmark (Real 3,660-Document Workspace)
 
-Measured on an active multi-agent + human collaborative workspace (**3,660 files**, **~13.0M total tokens**, mixed English & Korean, ~85 file edits/day):
+Measured on an active multi-agent + human collaborative workspace (**3,660 files**, **~13.0M total tokens**, mixed English & Korean, ~85 edits/day):
 
 - **Single static binary**: `~11 MB` (pure Go, zero runtime/CGO dependencies)
-- **Archive/backup hygiene**: `41.8%` of total tokens automatically separated and excluded from default queries
-- **Incremental no-op sync**: `~60–68 ms` across 3,660 indexed documents (4,800+ files on disk)
+- **Live multi-bot telemetry** (32 real CLI calls across two production bots): **`789,832 tok` baseline → `28,390 tok` returned (`96.4%` token reduction)**
+- **Archive/backup hygiene**: `41.8%` of total tokens automatically separated from default search
+- **Incremental no-op sync**: `~60–68 ms` across 3,660 docs (4,800+ files on disk); background watcher covers 690+ directories with sub-second debounced sync
 
 | Realistic Multi-Agent Task | Naive Full-File Read | `briefmap` Progressive Flow | Token Reduction | Query Latency |
 | :--- | ---: | ---: | ---: | ---: |
 | 1. Session Orientation (`map` + 48h `changes`) | 34,280 tok | 1,455 tok | **95.8%** | 26–33 ms |
 | 2. Targeted Lookup (`search` → `outline` → `read`) | 41,556 tok | 2,169 tok | **94.8%** | 39–55 ms |
-| 3. Giant Log Inspection (`outline` + 600-tok slice) | 77,358 tok | 1,741 tok | **97.7%** | 4–5 ms |
+| 3. Giant Log Inspection (`outline` + 600-tok `--tail`) | 77,358 tok | 1,741 tok | **97.7%** | 4–5 ms |
 | 4. Pre-Edit Impact Check (`links` + `outline` on hub doc) | 13,789 tok | 4,709 tok | **65.8%** | 4–6 ms |
 | 5. Facet Triage (`--where status=active` top 10) | 50,180 tok | 532 tok | **98.9%** | < 2 ms |
 | **TOTAL (5 tasks combined)** | **217,163 tok** | **10,606 tok** | **95.1%** | — |
@@ -92,9 +98,9 @@ go build -o briefmap ./cmd/briefmap
 
 ---
 
-## Quick Start
+## Quick Start (CLI)
 
-Every query command automatically runs a fast incremental sync—no manual initialization or config file required.
+Every query command automatically runs a fast incremental sync—no manual config required.
 
 ```bash
 # 1. Diagnose corpus size, archive/duplicate waste, and oversized sections
@@ -103,48 +109,56 @@ briefmap audit --dir /path/to/docs
 # 2. Orient an agent: active folders, top backlink hubs, and recent updates
 briefmap map --dir /path/to/docs
 
-# 3. Search with Dual FTS5 (EN + CJK) + frontmatter filters within token budget
-briefmap search "auth policy" --dir /path/to/docs --where status=active --budget 600
+# 3. Search with Dual FTS5 (EN + CJK) + frontmatter filters + freshness controls
+briefmap search "auth policy" --dir /path/to/docs --where status=active --sort recent --budget 600
 
-# 4. Inspect document structure & per-section token size BEFORE reading body text
-briefmap outline specs/auth.md --dir /path/to/docs
+# 4. Inspect structure & per-section token size (use --tail N on long logs)
+briefmap outline logs/updates.md --dir /path/to/docs --tail 10
 
-# 5. Read ONLY the needed section under a strict token cap (resume with --cursor)
-briefmap read "specs/auth.md#token-refresh" --dir /path/to/docs --max-tokens 600
-briefmap read "specs/auth.md#token-refresh" --dir /path/to/docs --max-tokens 600 --cursor 142
+# 5. Read ONLY the needed section under a strict token cap (--tail for newest entries!)
+briefmap read "logs/updates.md#records" --dir /path/to/docs --tail --max-tokens 600
 
-# 6. Check active backlinks (editing blast radius) before modifying or moving a doc
+# 6. Check active backlinks before editing, then apply a hash-verified safe append
 briefmap links specs/auth.md --dir /path/to/docs --hops 2
+briefmap patch "logs/updates.md#records" --dir /path/to/docs --expected-hash 2745437a8eac3b62 --append --content "- 2026-12-06 Added rate limiting."
 
-# 7. Track what changed since last revision or within recent hours
-briefmap changes --dir /path/to/docs --since-hours 24
-briefmap changes --dir /path/to/docs --since 42
+# 7. Start the background watcher for real-time section-level revision diffs
+briefmap daemon start --dir /path/to/docs
+briefmap changes --dir /path/to/docs --since 2
 ```
-
-### Example `outline` Output (`--format agent`)
-
-```text
-DOC: specs/auth.md (rev:12 | 2026-12-06 11:20 | 310L | ~4,120 tok | tier:active)
-META: status=active | type=decision-memo | owner=platform
-OUTLINE:
-  # Overview  [#overview | L1-24 | 180 tok]
-  ## Auth Flow  [#auth-flow | L25-165 | own:640 / sub:1030 tok]
-    -> specs/token-store.md#refresh
-    ### Retry Policy  [#retry-policy | L111-165 | 390 tok]
-  ## Raw Benchmark Dump  [#raw-benchmark-dump | L166-310 | 2,910 tok]
-BACKLINKS (4):
-  <- docs/architecture.md#security (~3,400 tok)
-```
-
-Agents see the exact token size of every heading and skip the 2,910-token dump automatically.
 
 ---
 
-## Integrating with AI Agents & Measuring Real Savings
+## MCP Server Setup
 
-Add the drop-in rules from [`docs/agent-prompt.md`](docs/agent-prompt.md) (English & Korean) to your `AGENTS.md`, `CLAUDE.md`, or bot system prompt.
+`briefmap mcp` speaks standard **Model Context Protocol (JSON-RPC 2.0)** over `stdio` (with an embedded real-time file watcher) or Streamable HTTP.
 
-To measure real-world savings across your bots:
+### Claude Code / Cursor / Codex / Antigravity (`stdio`)
+
+```json
+{
+  "mcpServers": {
+    "briefmap": {
+      "command": "briefmap",
+      "args": ["mcp", "--dir", "/path/to/your/docs", "--log-usage"]
+    }
+  }
+}
+```
+
+### Local Streamable HTTP Endpoint
+
+```bash
+briefmap mcp --dir /path/to/your/docs --http 127.0.0.1:7742 --token your-local-secret
+```
+
+Exposed MCP tools: `briefmap_map`, `briefmap_changes`, `briefmap_search`, `briefmap_outline`, `briefmap_read`, `briefmap_links`, `briefmap_audit`, `briefmap_patch`.
+
+---
+
+## Measuring Real-World Agent Savings
+
+Add the drop-in rules from [`docs/agent-prompt.md`](docs/agent-prompt.md) (English & Korean) to your `AGENTS.md`, `CLAUDE.md`, or bot system prompt, then enable telemetry:
 
 ```bash
 export BRIEFMAP_LOG_USAGE=1   # or pass --log-usage on any command
@@ -160,22 +174,24 @@ briefmap usage --dir /path/to/docs
 | `index` | Build or incrementally sync the workspace index | `--force`, `--local-index` |
 | `audit` | Diagnose corpus tokens, archive/duplicate waste, oversized sections | `--top 10` |
 | `map` | Compact workspace map (folders, backlink hubs, recent docs) | `--folders 12`, `--hubs 10`, `--recent 8` |
-| `search <q>` | Hybrid bilingual search + frontmatter facet filtering | `--where k=v`, `--tag t`, `--dir-prefix p`, `--limit 10`, `--budget 600`, `--include-archive` |
-| `outline <doc>` | Frontmatter, heading tree with `est_tokens`, outgoing & incoming links | `--format agent\|json` |
-| `read <target>` | Token-capped section or line-range reader (`doc#slug`) | `--max-tokens 800`, `--cursor N`, `--shallow`, `--lines start:end` |
+| `search <q>` | Hybrid bilingual search + frontmatter facet & freshness filtering | `--where k=v`, `--tag t`, `--dir-prefix p`, `--sort relevance\|recent`, `--since-days N`, `--budget 600` |
+| `outline <doc>` | Frontmatter, heading tree with `est_tokens`, `NEWER_REFS`, backlinks | `--tail N`, `--limit N` |
+| `read <target>` | Token-capped section/slice reader (`doc#slug`) | `--max-tokens 800`, `--tail`, `--cursor N`, `--shallow`, `--lines start:end` |
+| `patch <target>` | Optimistic-lock section `replace` or `append` | `--expected-hash <h>`, `--append`, `--content <text>`, `--file <path>` |
 | `links <doc>` | Outgoing links, unresolved links, active backlinks, 2-hop graph | `--hops 1\|2`, `--limit 15`, `--include-archive` |
-| `changes` | Revision-based diff (`--since`) or time-based recent edits | `--since <rev>`, `--since-hours 24`, `--limit 30` |
+| `changes` | Revision diffs (`--since`), git-diff sections, or recent files | `--since <rev>`, `--since-hours 24`, `--limit 30` |
+| `watch` | Foreground file watcher for real-time incremental indexing | `--debounce-ms 250` |
+| `daemon <act>` | Manage background watcher daemon (`start`, `stop`, `status`) | `--dir <path>`, `--format json` |
+| `mcp` | Start native MCP server (`stdio` default, or `--http`) | `--http 127.0.0.1:7742`, `--token <t>`, `--no-watch` |
 | `usage` | Summarize logged token savings from `usage.jsonl` | `--format agent\|json` |
-
-**Common Flags**: `--dir <path>` (or `$BRIEFMAP_DIR`), `--format agent|json`, `--local-index`, `--db <path>`, `--no-sync`, `--log-usage`.
 
 ---
 
 ## Roadmap
 
-- [x] **v0.1 (Core Engine & CLI)**: Deterministic parser (Markdown, YAML frontmatter, wikilinks, virtual chunks), Dual FTS5 (EN + CJK/Korean), archive/dedup hygiene, 9 CLI commands, usage telemetry, reproducible benchmark harness.
-- [ ] **v0.2 (Real-Time Daemon & MCP)**: Auto-managed background file watcher daemon (IPC single-writer), native MCP server (`stdio` + Streamable HTTP), optimistic `section_hash` safe section patching (`patch`).
-- [ ] **v0.3 (Graph Enrichment & Distribution)**: Implicit title/alias entity edges (`MENTIONS`), opt-in semantic embedding plugin (Layer 2 RRF), `brew` / `winget` / `scoop` / `npx` automated releases.
+- [x] **v0.1**: Deterministic parser, Dual FTS5 (EN + CJK/Korean), archive/dedup hygiene, progressive CLI, usage telemetry, benchmark harness.
+- [x] **v0.2**: `read --tail` & `outline --tail`, freshness & `active/draft` ranking + `NEWER_REFS`, `git diff` section attribution, background file watcher daemon, native MCP server (`stdio` + HTTP), `section_hash` safe section `patch`.
+- [ ] **v0.3**: Implicit title/alias entity graph (`MENTIONS`), opt-in semantic embedding plugin (Layer 2 RRF), `brew` / `winget` / `scoop` / `npx` automated binary releases.
 
 ---
 

@@ -168,4 +168,30 @@ Refresh token rotation policy with 15-minute expiry.
 	if chgMtime.Count < 2 {
 		t.Fatalf("expected >=2 active recent files in mtime mode, got %d", chgMtime.Count)
 	}
+
+	// 9. Tail reading on oversized section returns the END lines + PrevCursor
+	rdTail, err := st.Read("team/auth.md#대용량-로그", ReadOptions{MaxTokens: 250, Tail: true})
+	if err != nil {
+		t.Fatalf("tail read: %v", err)
+	}
+	if !rdTail.Tail || !rdTail.Truncated || rdTail.PrevCursor <= 0 || rdTail.EndLine != rdTail.RangeEndLine {
+		t.Fatalf("unexpected tail read result: tail=%v trunc=%v prev=%d end=%d/%d",
+			rdTail.Tail, rdTail.Truncated, rdTail.PrevCursor, rdTail.EndLine, rdTail.RangeEndLine)
+	}
+
+	// 10. Safe section patch (conflict on stale hash, succeed on valid hash)
+	rdSec, err := st.Read("team/주간회의.md#신규-안건", ReadOptions{MaxTokens: 500})
+	if err != nil {
+		t.Fatalf("read before patch: %v", err)
+	}
+	if _, err := st.Patch(PatchOptions{Target: "team/주간회의.md#신규-안건", ExpectedHash: "badhash", Mode: "append", Content: "- bad"}); err == nil {
+		t.Fatalf("expected conflict error with wrong hash")
+	}
+	pres, err := st.Patch(PatchOptions{Target: "team/주간회의.md#신규-안건", ExpectedHash: rdSec.SectionHash, Mode: "append", Content: "- 2차 실전 테스트 항목 추가"})
+	if err != nil {
+		t.Fatalf("valid patch failed: %v", err)
+	}
+	if pres.NewHash == pres.OldHash || pres.Rev <= stats3.Rev {
+		t.Fatalf("expected updated hash and rev, got %+v", pres)
+	}
 }
