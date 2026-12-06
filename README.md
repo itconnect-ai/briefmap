@@ -103,7 +103,7 @@ go install github.com/itconnect-ai/briefmap/cmd/briefmap@latest
 ### Option 3: Zero-Install `npx` Wrapper (Node 18+)
 
 ```bash
-npx -y @itconnect-ai/briefmap map --dir /path/to/docs
+npx -y briefmap map --dir /path/to/docs
 ```
 
 ### Option 4: Build from Source

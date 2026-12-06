@@ -14,18 +14,18 @@ git tag -a v0.3.0 -m "Release v0.3.0"
 git push origin main --tags
 ```
 
-## 2. Publishing the Optional `npx` Wrapper (`@itconnect-ai/briefmap`)
+## 2. Publishing the Optional `npx` Wrapper (`briefmap`)
 
 Once the GitHub Release assets for `vX.Y.Z` are published:
 
 ```bash
 cd npm
 npm login
-npm publish --access public
+npm publish
 ```
 
 Users can then run `briefmap` or register its MCP server with zero Go installation:
 
 ```bash
-npx -y @itconnect-ai/briefmap map --dir /path/to/docs
+npx -y briefmap map --dir /path/to/docs
 ```

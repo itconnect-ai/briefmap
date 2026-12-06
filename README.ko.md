@@ -103,7 +103,7 @@ go install github.com/itconnect-ai/briefmap/cmd/briefmap@latest
 ### 방법 3: 무설치 `npx` 래퍼 (Node 18+)
 
 ```bash
-npx -y @itconnect-ai/briefmap map --dir /path/to/docs
+npx -y briefmap map --dir /path/to/docs
 ```
 
 ### 방법 4: 소스에서 빌드

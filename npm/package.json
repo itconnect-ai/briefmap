@@ -1,5 +1,5 @@
 {
-  "name": "@itconnect-ai/briefmap",
+  "name": "briefmap",
   "version": "0.3.0",
   "description": "Zero-config, deterministic document graph, watcher, and MCP CLI that cuts AI agent context token usage by 90%+ on any local folder.",
   "license": "MIT",
