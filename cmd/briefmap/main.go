@@ -8,11 +8,13 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/itconnect-ai/briefmap/internal/config"
 	"github.com/itconnect-ai/briefmap/internal/format"
 	"github.com/itconnect-ai/briefmap/internal/mcp"
 	"github.com/itconnect-ai/briefmap/internal/store"
@@ -21,7 +23,7 @@ import (
 	"github.com/itconnect-ai/briefmap/internal/watcher"
 )
 
-const Version = "0.2.1"
+var Version = "0.3.0"
 
 type commonFlags struct {
 	dir        string
@@ -96,6 +98,10 @@ func main() {
 	switch cmd {
 	case "index":
 		err = cmdIndex(args)
+	case "init":
+		err = cmdInit(args)
+	case "embed":
+		err = cmdEmbed(args)
 	case "audit", "stats":
 		err = cmdAudit(args)
 	case "map":
@@ -143,15 +149,17 @@ Usage:
 
 Exploration Commands:
   index                 Build or incrementally update the workspace index
+  init                  Create an optional commented .briefmap.toml starter config
   audit                 Diagnose token bloat, archive/duplicate waste, and link health
   map                   Show compact workspace folder map, hub docs, and recent files
-  search <query>        Hybrid bilingual search (Dual FTS5 + metadata facets + freshness rank)
-  outline <doc>         Show frontmatter, heading tree with est_tokens, newer refs, and backlinks
-  read <doc[#slug]>     Read a token-capped section/slice (--tail for logs, --cursor to paginate)
-  patch <doc[#slug]>    Safely replace or append to a section with --expected-hash conflict check
-  links <doc>           Inspect outgoing links, active backlinks (edit impact), and 2-hop graph
-  changes               Show revision diffs (--since <rev>), git changed sections, or recent files
-  usage                 Summarize logged token savings telemetry
+  search <query>        Hybrid bilingual search (Dual FTS5 + facets + opt-in --semantic)
+  outline <doc>         Show frontmatter, META_DRIFT, compact tree, newer refs, backlinks
+  read <doc[#slug]>     Read a token-capped slice (--tail, --tail-lines, --around, --cursor)
+  patch <doc[#slug]>    Safely replace or append to a section with --expected-hash check
+  links <doc>           Inspect outgoing links, active backlinks, implicit MENTIONS, 2-hop
+  changes               Show revision diffs (--since <rev>), git changed sections, recent
+  embed                 Opt-in Layer-2 incremental section embeddings (Ollama / OpenAI API)
+  usage                 Summarize honest per-command token savings telemetry
 
 Real-Time & Agent Server Commands:
   watch                 Run foreground file watcher for instant section-level revision tracking
@@ -282,8 +290,8 @@ func cmdSearch(args []string) error {
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
 	var cf commonFlags
 	var whereFlags multiStringFlag
-	var tag, dirPrefix, sortBy, afterDate, beforeDate string
-	var includeArchive, includeDups bool
+	var tag, dirPrefix, sortBy, afterDate, beforeDate, semModel, semProvider, semEndpoint string
+	var includeArchive, includeDups, useSemantic bool
 	var limit, budget, sinceDays int
 	registerCommonFlags(fs, &cf)
 	fs.Var(&whereFlags, "where", "Frontmatter filter key=value (repeatable)")
@@ -293,6 +301,10 @@ func cmdSearch(args []string) error {
 	fs.IntVar(&sinceDays, "since-days", 0, "Only include documents modified within last N days")
 	fs.StringVar(&afterDate, "after", "", "Only include documents modified on/after YYYY-MM-DD")
 	fs.StringVar(&beforeDate, "before", "", "Only include documents modified on/before YYYY-MM-DD")
+	fs.BoolVar(&useSemantic, "semantic", false, "Enable Layer-2 semantic cosine RRF fusion (requires `briefmap embed`)")
+	fs.StringVar(&semProvider, "provider", "", "Override semantic provider (ollama or openai)")
+	fs.StringVar(&semEndpoint, "endpoint", "", "Override semantic endpoint URL")
+	fs.StringVar(&semModel, "model", "", "Override semantic embedding model")
 	fs.BoolVar(&includeArchive, "include-archive", false, "Include archived/backup documents")
 	fs.BoolVar(&includeDups, "include-dups", false, "Include exact duplicate copies")
 	fs.IntVar(&limit, "limit", 10, "Max hits to return")
@@ -319,18 +331,22 @@ func cmdSearch(args []string) error {
 	defer st.Close()
 
 	res, err := st.Search(store.SearchOptions{
-		Query:          query,
-		Where:          whereMap,
-		Tag:            tag,
-		DirPrefix:      dirPrefix,
-		IncludeArchive: includeArchive,
-		IncludeDups:    includeDups,
-		Sort:           sortBy,
-		SinceDays:      sinceDays,
-		AfterDate:      afterDate,
-		BeforeDate:     beforeDate,
-		Limit:          limit,
-		BudgetTokens:   budget,
+		Query:            query,
+		Where:            whereMap,
+		Tag:              tag,
+		DirPrefix:        dirPrefix,
+		IncludeArchive:   includeArchive,
+		IncludeDups:      includeDups,
+		Sort:             sortBy,
+		SinceDays:        sinceDays,
+		AfterDate:        afterDate,
+		BeforeDate:       beforeDate,
+		Semantic:         useSemantic,
+		SemanticProvider: semProvider,
+		SemanticEndpoint: semEndpoint,
+		SemanticModel:    semModel,
+		Limit:            limit,
+		BudgetTokens:     budget,
 	})
 	if err != nil {
 		return err
@@ -740,6 +756,82 @@ func cmdMCP(args []string) error {
 		return srv.ServeHTTP(ctx, httpAddr)
 	}
 	return srv.ServeStdio(ctx, os.Stdin, os.Stdout)
+}
+
+func cmdInit(args []string) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	var cf commonFlags
+	var force bool
+	registerCommonFlags(fs, &cf)
+	fs.BoolVar(&force, "force", false, "Overwrite existing .briefmap.toml")
+	if err := fs.Parse(reorderArgs(fs, args)); err != nil {
+		return err
+	}
+	rootAbs, _, err := store.ResolvePaths(cf.dir, store.OpenOptions{LocalIndex: cf.localIndex, ExplicitDB: cf.dbPath})
+	if err != nil {
+		return err
+	}
+	cfgPath := filepath.Join(rootAbs, config.FileName)
+	if !force {
+		if _, err := os.Stat(cfgPath); err == nil {
+			return fmt.Errorf("%s already exists (pass --force to overwrite)", cfgPath)
+		}
+	}
+	if err := os.WriteFile(cfgPath, []byte(config.StarterTOML()), 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("CREATED: %s\n", cfgPath)
+	return nil
+}
+
+func cmdEmbed(args []string) error {
+	fs := flag.NewFlagSet("embed", flag.ContinueOnError)
+	var cf commonFlags
+	var provider, endpoint, model, apiKeyEnv string
+	var batchSize, limit int
+	var force bool
+	registerCommonFlags(fs, &cf)
+	fs.StringVar(&provider, "provider", "", "Embedding provider: ollama (default) or openai")
+	fs.StringVar(&endpoint, "endpoint", "", "Embedding server URL (e.g. http://127.0.0.1:11434)")
+	fs.StringVar(&model, "model", "", "Embedding model (e.g. bge-m3, nomic-embed-text, text-embedding-3-small)")
+	fs.StringVar(&apiKeyEnv, "api-key-env", "", "Environment variable name holding Bearer token (openai mode)")
+	fs.IntVar(&batchSize, "batch", 32, "Sections per embedding API batch")
+	fs.IntVar(&limit, "limit", 0, "Optional cap on sections to embed in this run (0 = all pending)")
+	fs.BoolVar(&force, "force", false, "Re-embed all active sections regardless of cached section_hash")
+	if err := fs.Parse(reorderArgs(fs, args)); err != nil {
+		return err
+	}
+	st, _, err := openAndSync(cf, false)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	stats, err := st.Embed(ctx, store.EmbedOptions{
+		Provider:  provider,
+		Endpoint:  endpoint,
+		Model:     model,
+		APIKeyEnv: apiKeyEnv,
+		BatchSize: batchSize,
+		Limit:     limit,
+		Force:     force,
+		OnProgress: func(done, total int) {
+			if cf.formatMode != "json" {
+				fmt.Fprintf(os.Stderr, "\r[briefmap embed] %d / %d sections...", done, total)
+			}
+		},
+	})
+	if cf.formatMode != "json" && stats != nil && stats.Embedded > 0 {
+		fmt.Fprintln(os.Stderr)
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Print(format.RenderEmbed(stats, cf.formatMode))
+	return nil
 }
 
 func cmdUsage(args []string) error {

@@ -7,6 +7,10 @@
 # Local index (if portable --local-index mode is used)
 .briefmap/
 
+# npm wrapper runtime downloads
+npm/vendor/
+npm/node_modules/
+
 # Go test / coverage artifacts
 *.test
 *.out

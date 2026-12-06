@@ -74,7 +74,7 @@ func Run(ctx context.Context, st *store.Store, opts Options) error {
 			if walkErr != nil || !d.IsDir() {
 				return nil
 			}
-			if p != st.RootDir && store.IsSkippedDir(d.Name()) {
+			if p != st.RootDir && st.ShouldSkipDir(d.Name()) {
 				return filepath.SkipDir
 			}
 			if err := fw.Add(p); err == nil {
@@ -157,13 +157,13 @@ func Run(ctx context.Context, st *store.Store, opts Options) error {
 				continue
 			}
 			base := filepath.Base(ev.Name)
-			if store.IsSkippedDir(base) || filepath.Ext(base) == ".tmp" {
+			if st.ShouldSkipDir(base) || filepath.Ext(base) == ".tmp" {
 				continue
 			}
 			// Dynamically watch newly created subdirectories
 			if ev.Op&fsnotify.Create != 0 {
 				if info, serr := os.Stat(ev.Name); serr == nil && info.IsDir() {
-					if !store.IsSkippedDir(info.Name()) {
+					if !st.ShouldSkipDir(info.Name()) {
 						added := addDirRecursive(ev.Name)
 						mu.Lock()
 						watchedCount += added
@@ -173,7 +173,7 @@ func Run(ctx context.Context, st *store.Store, opts Options) error {
 					continue
 				}
 			}
-			if ev.Op&(fsnotify.Remove|fsnotify.Rename) != 0 || store.IsSupportedExt(filepath.Ext(ev.Name)) {
+			if ev.Op&(fsnotify.Remove|fsnotify.Rename) != 0 || st.ShouldIndexExt(filepath.Ext(ev.Name)) {
 				triggerSync()
 			}
 

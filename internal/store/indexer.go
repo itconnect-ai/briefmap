@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/itconnect-ai/briefmap/internal/config"
 	"github.com/itconnect-ai/briefmap/internal/parser"
 )
 
@@ -91,6 +92,42 @@ func IsSupportedExt(ext string) bool {
 	return defaultSupportedExts[strings.ToLower(ext)]
 }
 
+func (s *Store) isSkippedDir(name string) bool {
+	low := strings.ToLower(name)
+	if defaultSkipDirs[low] {
+		return true
+	}
+	if s != nil && s.Config != nil {
+		for _, d := range s.Config.IgnoreDirs {
+			if strings.ToLower(strings.TrimSpace(d)) == low {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Store) isSupportedExt(ext string) bool {
+	low := strings.ToLower(ext)
+	if defaultSupportedExts[low] {
+		return true
+	}
+	if s != nil && s.Config != nil {
+		for _, e := range s.Config.ExtraExts {
+			if e == low {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ShouldSkipDir exposes workspace-configured dir skipping for watchers.
+func (s *Store) ShouldSkipDir(name string) bool { return s.isSkippedDir(name) }
+
+// ShouldIndexExt exposes workspace-configured extension matching for watchers.
+func (s *Store) ShouldIndexExt(ext string) bool { return s.isSupportedExt(ext) }
+
 // SyncStats reports what happened during an index/sync run.
 type SyncStats struct {
 	Rev        int64         `json:"rev"`
@@ -151,7 +188,7 @@ func (s *Store) Sync(force bool) (*SyncStats, error) {
 			if absPath == s.RootDir {
 				return nil
 			}
-			if defaultSkipDirs[strings.ToLower(name)] {
+			if s.isSkippedDir(name) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -159,8 +196,12 @@ func (s *Store) Sync(force bool) (*SyncStats, error) {
 		if d.Type()&fs.ModeSymlink != 0 {
 			return nil
 		}
+		if strings.EqualFold(name, config.FileName) {
+			stats.Skipped++
+			return nil
+		}
 		ext := strings.ToLower(filepath.Ext(name))
-		if !defaultSupportedExts[ext] {
+		if !s.isSupportedExt(ext) {
 			stats.Skipped++
 			return nil
 		}
@@ -169,7 +210,7 @@ func (s *Store) Sync(force bool) (*SyncStats, error) {
 			stats.Skipped++
 			return nil
 		}
-		if info.Size() > MaxTextFileBytes {
+		if info.Size() > s.Config.MaxFileBytes() {
 			stats.Skipped++
 			return nil
 		}
@@ -232,6 +273,7 @@ func (s *Store) Sync(force bool) (*SyncStats, error) {
 	nowUnix := time.Now().Unix()
 
 	needGraphRebuild := false
+	var changedDocIDs []int64
 
 	if force {
 		// Full force rebuild: clearing FTS tables in bulk avoids per-document FTS deletes
@@ -287,11 +329,11 @@ func (s *Store) Sync(force bool) (*SyncStats, error) {
 			prevHeadings, _ = loadSectionHashes(tx, ex.id)
 		}
 
-		docID, err := upsertParsedDoc(tx, r.file, r.parsed, newRev)
+		docID, err := s.upsertParsedDoc(tx, r.file, r.parsed, newRev)
 		if err != nil {
 			return nil, fmt.Errorf("upsert %s: %w", r.file.relPath, err)
 		}
-		_ = docID
+		changedDocIDs = append(changedDocIDs, docID)
 
 		if existed {
 			stats.Modified++
@@ -332,6 +374,15 @@ func (s *Store) Sync(force bool) (*SyncStats, error) {
 		}
 		if err := resolveLinksTx(tx); err != nil {
 			return nil, fmt.Errorf("resolve links: %w", err)
+		}
+		if s.Config == nil || s.Config.MentionsEnabled() {
+			var scope []int64
+			if !isInitialIndex && !force && stats.Added == 0 && stats.Deleted == 0 && len(changedDocIDs) > 0 && len(changedDocIDs) <= 20 {
+				scope = changedDocIDs
+			}
+			if err := resolveMentionsTx(tx, scope); err != nil {
+				return nil, fmt.Errorf("resolve mentions: %w", err)
+			}
 		}
 		if _, err := tx.Exec(`INSERT INTO meta(key, value) VALUES('current_rev', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, strconv.FormatInt(newRev, 10)); err != nil {
 			return nil, err
@@ -464,13 +515,21 @@ func diffSectionHeadings(prev map[string]string, next []parser.Section) []string
 	return diff
 }
 
-func classifyTier(relPath string, meta []parser.MetaKV) string {
+func (s *Store) classifyTier(relPath string, meta []parser.MetaKV) string {
 	lowerPath := strings.ToLower(relPath)
 	segments := strings.Split(lowerPath, "/")
 	for _, seg := range segments {
 		for _, kw := range archivePathKeywords {
 			if strings.Contains(seg, kw) {
 				return "archive"
+			}
+		}
+		if s != nil && s.Config != nil {
+			for _, kw := range s.Config.ArchiveDirs {
+				kw = strings.ToLower(strings.TrimSpace(kw))
+				if kw != "" && strings.Contains(seg, kw) {
+					return "archive"
+				}
 			}
 		}
 	}
@@ -480,19 +539,26 @@ func classifyTier(relPath string, meta []parser.MetaKV) string {
 			if archiveStatuses[v] {
 				return "archive"
 			}
+			if s != nil && s.Config != nil {
+				for _, as := range s.Config.ArchiveStatuses {
+					if strings.ToLower(strings.TrimSpace(as)) == v {
+						return "archive"
+					}
+				}
+			}
 		}
 	}
 	return "active"
 }
 
-func upsertParsedDoc(tx *sql.Tx, file diskFile, doc *parser.ParsedDoc, rev int64) (int64, error) {
+func (s *Store) upsertParsedDoc(tx *sql.Tx, file diskFile, doc *parser.ParsedDoc, rev int64) (int64, error) {
 	dirPath := path.Dir(file.relPath)
 	if dirPath == "." {
 		dirPath = ""
 	}
 	base := path.Base(file.relPath)
 	stem := strings.ToLower(strings.TrimSuffix(base, path.Ext(base)))
-	tier := classifyTier(file.relPath, doc.Meta)
+	tier := s.classifyTier(file.relPath, doc.Meta)
 	aliasesJSON, _ := json.Marshal(doc.Aliases)
 
 	var existingID int64
@@ -700,14 +766,14 @@ func resolveLinksTx(tx *sql.Tx) error {
 	}
 	rows.Close()
 
-	// Load all links
+	// Load all explicit links (implicit mentions are handled separately by resolveMentionsTx)
 	type linkRow struct {
 		id        int64
 		srcDocID  int64
 		rawTarget string
 		kind      string
 	}
-	lrows, err := tx.Query(`SELECT id, src_doc_id, raw_target, kind FROM links`)
+	lrows, err := tx.Query(`SELECT id, src_doc_id, raw_target, kind FROM links WHERE kind != 'mention'`)
 	if err != nil {
 		return err
 	}

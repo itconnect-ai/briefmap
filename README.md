@@ -3,7 +3,8 @@
 > **A brief map before reading.** Zero-config, deterministic document graph, real-time file watcher, and native MCP server/CLI that cuts AI agent context token usage by **90%+** on any local folder.
 
 [![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
-[![Release](https://img.shields.io/badge/Version-v0.2.1-blue)](#roadmap)
+[![Release](https://img.shields.io/badge/Version-v0.3.0-blue)](#roadmap)
+[![CI](https://github.com/itconnect-ai/briefmap/actions/workflows/ci.yml/badge.svg)](https://github.com/itconnect-ai/briefmap/actions/workflows/ci.yml)
 [![Zero CGO](https://img.shields.io/badge/Dependencies-Single%20Static%20Binary-2ea44f)](#installation)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%26%20HTTP-purple)](#mcp-server-setup)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -52,6 +53,11 @@ When humans and multiple AI agents collaborate inside a shared folder of Markdow
   - `briefmap daemon start|stop|status` runs a lightweight detached cross-platform file watcher (`fsnotify` + debounced incremental sync) recording exact section-level revisions in real time.
   - `briefmap mcp` exposes 8 Progressive Disclosure tools (`briefmap_*`) over `stdio` (with an embedded watcher) or Streamable HTTP (`--http 127.0.0.1:7742`).
   - `briefmap patch` / `briefmap_patch` applies optimistic-concurrency section edits (`replace` or `append`) verified against `section_hash` to prevent multi-agent overwrites.
+- **Implicit Entity Graph (`MENTIONS`) & Project Config (v0.3)**:
+  - Connects unlinked notes deterministically (zero LLM cost) via Aho-Corasick matching against unambiguous active document titles and Frontmatter `aliases`, exposed separately in `briefmap links` without polluting explicit backlinks.
+  - Optional `.briefmap.toml` (`briefmap init`) lets teams customize `ignore_dirs`, `archive_dirs`, `archive_statuses`, `extra_exts`, and semantic settings while staying zero-config by default.
+- **Opt-In Layer-2 Semantic Search (v0.3)**:
+  - Core indexing stays 100% zero-model. When you want synonym/conceptual recall (`"authentication"` ↔ `"passkeys / sign-in"`), run `briefmap embed` against local **Ollama** (`bge-m3`, `nomic-embed-text`) or any **OpenAI-compatible API**, then search with `--semantic` to fuse vector cosine similarity with Dual-FTS5 via RRF.
 - **Zero Folder Pollution**: Index and daemon files live outside your workspace in OS cache (`~/.cache/briefmap/` or `%LOCALAPPDATA%\briefmap\`), avoiding Git noise and cloud-sync (Obsidian Sync, Dropbox, OneDrive) SQLite corruption.
 
 ---
@@ -84,13 +90,23 @@ go run ./bench --dir /path/to/your/docs --query "architecture"
 
 ## Installation
 
-### Option 1: Install via Go (`Go 1.22+`, zero CGO)
+### Option 1: Prebuilt Binaries (GitHub Releases — No Go Required)
+
+Download the single static binary for Windows, macOS, or Linux from [GitHub Releases](https://github.com/itconnect-ai/briefmap/releases).
+
+### Option 2: Install via Go (`Go 1.22+`, zero CGO)
 
 ```bash
 go install github.com/itconnect-ai/briefmap/cmd/briefmap@latest
 ```
 
-### Option 2: Build from Source
+### Option 3: Zero-Install `npx` Wrapper (Node 18+)
+
+```bash
+npx -y @itconnect-ai/briefmap map --dir /path/to/docs
+```
+
+### Option 4: Build from Source
 
 ```bash
 git clone https://github.com/itconnect-ai/briefmap.git
@@ -127,6 +143,11 @@ briefmap patch "logs/updates.md#records" --dir /path/to/docs --expected-hash 274
 # 7. Start the background watcher for real-time section-level revision diffs
 briefmap daemon start --dir /path/to/docs
 briefmap changes --dir /path/to/docs --since 2
+
+# 8. Optional: create .briefmap.toml or enable Layer-2 semantic search (local Ollama)
+briefmap init --dir /path/to/docs
+briefmap embed --dir /path/to/docs --provider ollama --model bge-m3
+briefmap search "authentication" --dir /path/to/docs --semantic
 ```
 
 ---
@@ -174,9 +195,11 @@ briefmap usage --dir /path/to/docs
 | Command | Purpose | Key Flags |
 | :--- | :--- | :--- |
 | `index` | Build or incrementally sync the workspace index | `--force`, `--local-index` |
-| `audit` | Diagnose corpus tokens, archive/duplicate waste, oversized sections | `--top 10` |
+| `init` | Generate an optional commented `.briefmap.toml` starter config | `--force` |
+| `embed` | Opt-in Layer-2 incremental section embeddings (Ollama / OpenAI API) | `--provider`, `--endpoint`, `--model`, `--batch 32`, `--limit N` |
+| `audit` | Diagnose corpus tokens, archive/duplicate waste, mentions, embeddings | `--top 10` |
 | `map` | Compact workspace map (folders, backlink hubs, recent docs) | `--folders 12`, `--hubs 10`, `--recent 8` |
-| `search <q>` | Hybrid bilingual search + inline operators (`mod:>=YYYY-MM-DD`) & facets | `--where k=v`, `--after`, `--before`, `--sort relevance\|recent`, `--since-days N`, `--budget 600` |
+| `search <q>` | Hybrid bilingual search + inline operators (`mod:>=YYYY-MM-DD`) + `--semantic` | `--where k=v`, `--after`, `--before`, `--sort`, `--semantic`, `--budget 600` |
 | `outline <doc>` | Frontmatter, `META_DRIFT`, compact heading tree with `sec_date`, `NEWER_REFS` | `--tail N`, `--limit N`, `--all` |
 | `read <target>` | Token-capped section/slice reader (`doc#slug`) | `--max-tokens 800`, `--tail`, `--tail-lines N`, `--around <line>`, `--cursor N`, `--shallow` |
 | `patch <target>` | Optimistic-lock section `replace` or `append` | `--expected-hash <h>`, `--append`, `--content <text>`, `--file <path>` |
@@ -193,7 +216,7 @@ briefmap usage --dir /path/to/docs
 
 - [x] **v0.1**: Deterministic parser, Dual FTS5 (EN + CJK/Korean), archive/dedup hygiene, progressive CLI, usage telemetry, benchmark harness.
 - [x] **v0.2**: `read --tail` & `outline --tail`, freshness & `active/draft` ranking + `NEWER_REFS`, `git diff` section attribution, background file watcher daemon, native MCP server (`stdio` + HTTP), `section_hash` safe section `patch`.
-- [ ] **v0.3**: Implicit title/alias entity graph (`MENTIONS`), opt-in semantic embedding plugin (Layer 2 RRF), `brew` / `winget` / `scoop` / `npx` automated binary releases.
+- [x] **v0.3**: Implicit title/alias entity graph (`MENTIONS`), optional `.briefmap.toml` project config, opt-in Layer-2 semantic embeddings & RRF hybrid search (Ollama + OpenAI-compatible API), GitHub Actions CI + GoReleaser cross-platform binaries + zero-dep `npx` wrapper.
 
 ---
 

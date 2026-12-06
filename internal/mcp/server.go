@@ -311,6 +311,8 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 			SinceDays:      sinceDays,
 			AfterDate:      after,
 			BeforeDate:     before,
+			Semantic:       boolArg(args, "semantic", false),
+			SemanticModel:  strArg(args, "model", ""),
 			Limit:          intArg(args, "limit", 10),
 			BudgetTokens:   intArg(args, "budget", 600),
 		})
@@ -454,6 +456,8 @@ func toolDefinitions() []toolSpec {
 					"since_days":      map[string]any{"type": "integer", "description": "Only docs modified within last N days"},
 					"after":           map[string]any{"type": "string", "description": "Only docs modified on/after YYYY-MM-DD"},
 					"before":          map[string]any{"type": "string", "description": "Only docs modified on/before YYYY-MM-DD"},
+					"semantic":        map[string]any{"type": "boolean", "description": "Opt-in Layer-2 semantic vector RRF fusion (requires prior `briefmap embed`)"},
+					"model":           map[string]any{"type": "string", "description": "Optional embedding model override when semantic=true"},
 					"limit":           map[string]any{"type": "integer", "description": "Max hits (default 10)"},
 					"budget":          map[string]any{"type": "integer", "description": "Token budget cap (default 600)"},
 					"include_archive": map[string]any{"type": "boolean"},

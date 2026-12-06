@@ -71,8 +71,12 @@ func RenderAudit(rep *store.AuditReport, mode string) string {
 		fmtInt(rep.ArchiveDocs), fmtInt(rep.ArchiveTokens), rep.ArchivePctTokens)
 	fmt.Fprintf(&b, "HYGIENE: dup_copies=%d (~%s tok) | ambiguous_stems=%d | zero_heading=%d | oversized_sections(>2k tok)=%d\n",
 		rep.DuplicateDocs, fmtInt(rep.DuplicateTokens), rep.AmbiguousStems, rep.ZeroHeadingDocs, rep.OversizedSections)
-	fmt.Fprintf(&b, "GRAPH  : frontmatter=%d (%.1f%%) | links=%s (resolved %.1f%%) | tags=%s | recent_24h=%d | recent_7d=%d\n",
-		rep.FrontmatterDocs, rep.FrontmatterPct, fmtInt(rep.TotalLinks), rep.LinkResolvePct, fmtInt(rep.TotalTags), rep.Recent24hDocs, rep.Recent7dDocs)
+	embStr := ""
+	if rep.EmbeddedSections > 0 {
+		embStr = fmt.Sprintf(" | embeddings=%s (%s)", fmtInt(rep.EmbeddedSections), rep.EmbeddingModel)
+	}
+	fmt.Fprintf(&b, "GRAPH  : frontmatter=%d (%.1f%%) | links=%s (resolved %.1f%%) | mentions=%s | tags=%s | recent_24h=%d | recent_7d=%d%s\n",
+		rep.FrontmatterDocs, rep.FrontmatterPct, fmtInt(rep.TotalLinks), rep.LinkResolvePct, fmtInt(rep.ImplicitMentions), fmtInt(rep.TotalTags), rep.Recent24hDocs, rep.Recent7dDocs, embStr)
 
 	if len(rep.TopStatuses) > 0 {
 		parts := make([]string, 0, len(rep.TopStatuses))
@@ -151,8 +155,12 @@ func RenderSearch(res *store.SearchResult, mode string) string {
 		return toJSON(res)
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "SEARCH %q (rev:%d | hits:%d/%d | ~%d/%d tok budget | baseline_full:%s tok)\n",
-		res.Query, res.Rev, len(res.Hits), res.TotalMatches, res.ReturnedTokens, res.BudgetTokens, fmtInt(res.BaselineTokens))
+	semTag := ""
+	if res.SemanticNote != "" {
+		semTag = " | " + res.SemanticNote
+	}
+	fmt.Fprintf(&b, "SEARCH %q (rev:%d | hits:%d/%d | ~%d/%d tok budget | baseline_full:%s tok%s)\n",
+		res.Query, res.Rev, len(res.Hits), res.TotalMatches, res.ReturnedTokens, res.BudgetTokens, fmtInt(res.BaselineTokens), semTag)
 	if len(res.Hits) == 0 {
 		b.WriteString("  (no matching active documents; try --include-archive or broader terms)\n")
 		return b.String()
@@ -412,6 +420,22 @@ func RenderLinks(rep *store.LinksReport, mode string) string {
 	if totBL > len(rep.Backlinks) {
 		fmt.Fprintf(&b, "  ... +%d more backlinks (pass --limit 0 for all)\n", totBL-len(rep.Backlinks))
 	}
+	if len(rep.MentionsOut) > 0 {
+		fmt.Fprintf(&b, "IMPLICIT MENTIONS OUT (%d — unlinked entities mentioned here):\n", len(rep.MentionsOut))
+		for _, m := range rep.MentionsOut {
+			fmt.Fprintf(&b, "  ..> %s [term:%q | ~%s tok]\n", m.RelPath, m.Heading, fmtInt(m.EstTokens))
+		}
+	}
+	if len(rep.MentionedBy) > 0 {
+		fmt.Fprintf(&b, "IMPLICITLY MENTIONED BY (%d — unlinked docs mentioning this title/alias):\n", len(rep.MentionedBy))
+		for _, m := range rep.MentionedBy {
+			ref := m.RelPath
+			if m.SectionSlug != "" {
+				ref += "#" + m.SectionSlug
+			}
+			fmt.Fprintf(&b, "  <.. %s [term:%q | ~%s tok]\n", ref, m.Heading, fmtInt(m.EstTokens))
+		}
+	}
 	if len(rep.TwoHopNeighbors) > 0 {
 		fmt.Fprintf(&b, "2-HOP RELATED (%d):\n", len(rep.TwoHopNeighbors))
 		for _, n := range rep.TwoHopNeighbors {
@@ -473,6 +497,14 @@ func RenderChanges(rep *store.ChangesReport, mode string) string {
 		fmt.Fprintf(&b, "  %s [%s] %s (~%s tok%s)%s%s\n", sym, it.Modified, it.RelPath, fmtInt(it.EstTokens), delta, hdg, tailTip)
 	}
 	return b.String()
+}
+
+func RenderEmbed(st *store.EmbedStats, mode string) string {
+	if mode == "json" {
+		return toJSON(st)
+	}
+	return fmt.Sprintf("EMBEDDED (%s %s): active_sections=%d | embedded=%d | skipped=%d | dim=%d | %dms\n",
+		st.Provider, st.Model, st.TotalActiveSections, st.Embedded, st.Skipped, st.Dim, st.DurationMs)
 }
 
 func RenderPatch(res *store.PatchResult, mode string) string {

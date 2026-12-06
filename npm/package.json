@@ -1,0 +1,41 @@
+{
+  "name": "@itconnect-ai/briefmap",
+  "version": "0.3.0",
+  "description": "Zero-config, deterministic document graph, watcher, and MCP CLI that cuts AI agent context token usage by 90%+ on any local folder.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/itconnect-ai/briefmap.git",
+    "directory": "npm"
+  },
+  "homepage": "https://github.com/itconnect-ai/briefmap#readme",
+  "bugs": {
+    "url": "https://github.com/itconnect-ai/briefmap/issues"
+  },
+  "keywords": [
+    "ai-agents",
+    "mcp",
+    "markdown",
+    "obsidian",
+    "knowledge-graph",
+    "token-optimization",
+    "cli",
+    "rag"
+  ],
+  "bin": {
+    "briefmap": "bin/briefmap.js"
+  },
+  "files": [
+    "bin/",
+    "scripts/"
+  ],
+  "scripts": {
+    "postinstall": "node scripts/install.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

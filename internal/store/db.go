@@ -11,10 +11,11 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/itconnect-ai/briefmap/internal/config"
 	_ "modernc.org/sqlite"
 )
 
-const SchemaVersion = "3"
+const SchemaVersion = "4"
 
 // OpenOptions configures where and how the index database is stored.
 type OpenOptions struct {
@@ -22,10 +23,11 @@ type OpenOptions struct {
 	ExplicitDB string // Override DB path directly
 }
 
-// Store wraps the SQLite graph + Dual FTS5 index for a single workspace root.
+// Store wraps the SQLite graph + Dual FTS5 + optional vector index for a single workspace root.
 type Store struct {
 	RootDir string
 	DBPath  string
+	Config  *config.Config
 	DB      *sql.DB
 }
 
@@ -98,6 +100,11 @@ func Open(rootDir string, opts OpenOptions) (*Store, error) {
 		return nil, fmt.Errorf("create db directory: %w", err)
 	}
 
+	cfg, _, err := config.Load(rootAbs)
+	if err != nil {
+		return nil, err
+	}
+
 	dsn := dbPath + "?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-32000)&_pragma=wal_autocheckpoint(1000)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -108,6 +115,7 @@ func Open(rootDir string, opts OpenOptions) (*Store, error) {
 	st := &Store{
 		RootDir: rootAbs,
 		DBPath:  dbPath,
+		Config:  cfg,
 		DB:      db,
 	}
 	if err := st.initSchema(); err != nil {
@@ -251,6 +259,18 @@ func (s *Store) initSchema() error {
 			body,
 			tokenize='trigram'
 		)`,
+
+		// Opt-in Layer-2 semantic embeddings (packed L2-normalized float32 blobs)
+		`CREATE TABLE IF NOT EXISTS section_embeddings (
+			section_id INTEGER PRIMARY KEY REFERENCES sections(id) ON DELETE CASCADE,
+			doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+			model TEXT NOT NULL,
+			section_hash TEXT NOT NULL,
+			dim INTEGER NOT NULL,
+			vec BLOB NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_sec_emb_model ON section_embeddings(model)`,
+		`CREATE INDEX IF NOT EXISTS idx_sec_emb_doc ON section_embeddings(doc_id)`,
 	}
 
 	for _, stmt := range stmts {
@@ -273,6 +293,7 @@ func (s *Store) initSchema() error {
 
 func (s *Store) dropDataTables() error {
 	drops := []string{
+		`DROP TABLE IF EXISTS section_embeddings`,
 		`DROP TABLE IF EXISTS fts_trigram`,
 		`DROP TABLE IF EXISTS fts_word`,
 		`DROP TABLE IF EXISTS revisions`,

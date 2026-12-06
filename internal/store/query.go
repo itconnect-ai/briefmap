@@ -39,6 +39,9 @@ type AuditReport struct {
 	TotalLinks        int             `json:"total_links"`
 	ResolvedLinks     int             `json:"resolved_links"`
 	LinkResolvePct    float64         `json:"link_resolve_pct"`
+	ImplicitMentions  int             `json:"implicit_mentions"`
+	EmbeddedSections  int             `json:"embedded_sections,omitempty"`
+	EmbeddingModel    string          `json:"embedding_model,omitempty"`
 	TotalTags         int             `json:"total_tags"`
 	Recent24hDocs     int             `json:"recent_24h_docs"`
 	Recent7dDocs      int             `json:"recent_7d_docs"`
@@ -108,20 +111,24 @@ type RecentDoc struct {
 	Modified  string `json:"modified"`
 }
 
-// SearchOptions controls hybrid lexical + metadata + graph search.
+// SearchOptions controls hybrid lexical + metadata + graph + opt-in semantic search.
 type SearchOptions struct {
-	Query          string
-	Where          map[string]string
-	Tag            string
-	DirPrefix      string
-	IncludeArchive bool
-	IncludeDups    bool
-	Sort           string // "relevance" (default) or "recent"
-	SinceDays      int    // filter documents modified within last N days
-	AfterDate      string // YYYY-MM-DD inclusive lower bound on modified date
-	BeforeDate     string // YYYY-MM-DD inclusive upper bound on modified date
-	Limit          int
-	BudgetTokens   int
+	Query            string
+	Where            map[string]string
+	Tag              string
+	DirPrefix        string
+	IncludeArchive   bool
+	IncludeDups      bool
+	Sort             string // "relevance" (default) or "recent"
+	SinceDays        int    // filter documents modified within last N days
+	AfterDate        string // YYYY-MM-DD inclusive lower bound on modified date
+	BeforeDate       string // YYYY-MM-DD inclusive upper bound on modified date
+	Semantic         bool   // Opt-in Layer-2 vector cosine RRF fusion
+	SemanticProvider string
+	SemanticEndpoint string
+	SemanticModel    string
+	Limit            int
+	BudgetTokens     int
 }
 
 type SearchHit struct {
@@ -154,6 +161,7 @@ type SearchResult struct {
 	BudgetTokens   int         `json:"budget_tokens"`
 	ReturnedTokens int         `json:"returned_tokens"`
 	BaselineTokens int         `json:"baseline_tokens"` // Sum of unique matched full doc tokens
+	SemanticNote   string      `json:"semantic_note,omitempty"`
 	Hits           []SearchHit `json:"hits"`
 }
 
@@ -256,19 +264,21 @@ type ReadResult struct {
 	Content         string `json:"content"`
 }
 
-// LinksReport shows outgoing links, incoming backlinks, duplicates, and optional 2-hop neighbors.
+// LinksReport shows outgoing links, incoming backlinks, implicit mentions, duplicates, and optional 2-hop neighbors.
 type LinksReport struct {
-	RelPath          string    `json:"rel_path"`
-	Rev              int64     `json:"rev"`
-	EstTokens        int       `json:"est_tokens"`
-	Tier             string    `json:"tier"`
-	TotalOutgoing    int       `json:"total_outgoing"`
-	TotalBacklinks   int       `json:"total_backlinks"`
-	Outgoing         []LinkRef `json:"outgoing"`
-	Unresolved       []LinkRef `json:"unresolved,omitempty"`
-	Backlinks        []LinkRef `json:"backlinks"`
-	TwoHopNeighbors  []LinkRef `json:"two_hop_neighbors,omitempty"`
-	Duplicates       []string  `json:"duplicates,omitempty"`
+	RelPath         string    `json:"rel_path"`
+	Rev             int64     `json:"rev"`
+	EstTokens       int       `json:"est_tokens"`
+	Tier            string    `json:"tier"`
+	TotalOutgoing   int       `json:"total_outgoing"`
+	TotalBacklinks  int       `json:"total_backlinks"`
+	Outgoing        []LinkRef `json:"outgoing"`
+	Unresolved      []LinkRef `json:"unresolved,omitempty"`
+	Backlinks       []LinkRef `json:"backlinks"`
+	MentionsOut     []LinkRef `json:"mentions_out,omitempty"`
+	MentionedBy     []LinkRef `json:"mentioned_by,omitempty"`
+	TwoHopNeighbors []LinkRef `json:"two_hop_neighbors,omitempty"`
+	Duplicates      []string  `json:"duplicates,omitempty"`
 }
 
 // ChangesReport summarizes incremental revisions or recently modified files.
@@ -323,10 +333,12 @@ func (s *Store) Audit(topN int) (*AuditReport, error) {
 		rep.FrontmatterPct = round1(float64(rep.FrontmatterDocs) * 100 / float64(rep.TotalDocs))
 	}
 
-	_ = s.DB.QueryRow(`SELECT COUNT(*), COALESCE(SUM(CASE WHEN resolved = 1 THEN 1 ELSE 0 END), 0) FROM links`).Scan(&rep.TotalLinks, &rep.ResolvedLinks)
+	_ = s.DB.QueryRow(`SELECT COUNT(*), COALESCE(SUM(CASE WHEN resolved = 1 THEN 1 ELSE 0 END), 0) FROM links WHERE kind != 'mention'`).Scan(&rep.TotalLinks, &rep.ResolvedLinks)
 	if rep.TotalLinks > 0 {
 		rep.LinkResolvePct = round1(float64(rep.ResolvedLinks) * 100 / float64(rep.TotalLinks))
 	}
+	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM links WHERE kind = 'mention'`).Scan(&rep.ImplicitMentions)
+	_ = s.DB.QueryRow(`SELECT COUNT(*), COALESCE(MAX(model), '') FROM section_embeddings`).Scan(&rep.EmbeddedSections, &rep.EmbeddingModel)
 	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM tags`).Scan(&rep.TotalTags)
 	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM documents WHERE mtime_ns >= ?`, cut24h).Scan(&rep.Recent24hDocs)
 	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM documents WHERE mtime_ns >= ?`, cut7d).Scan(&rep.Recent7dDocs)
@@ -485,13 +497,13 @@ func (s *Store) Map(topFolders int, topHubs int, recentLimit int) (*MapReport, e
 		}
 	}
 
-	// Hub docs: ranked primarily by active incoming backlink authority across active canonical docs
+	// Hub docs: ranked primarily by active explicit incoming backlink authority across active canonical docs
 	hrows, err := s.DB.Query(`
 		SELECT d.rel_path, d.title, d.est_tokens,
 		       COUNT(DISTINCT CASE WHEN sd.tier = 'active' AND sd.canonical_doc_id IS NULL THEN l.src_doc_id END) AS bl_cnt,
 		       COALESCE((SELECT m.value FROM doc_meta m WHERE m.doc_id = d.id AND m.key = 'status' LIMIT 1), '') AS status
 		FROM documents d
-		LEFT JOIN links l ON l.dst_doc_id = d.id AND l.resolved = 1
+		LEFT JOIN links l ON l.dst_doc_id = d.id AND l.resolved = 1 AND l.kind != 'mention'
 		LEFT JOIN documents sd ON sd.id = l.src_doc_id
 		WHERE d.tier = 'active' AND d.canonical_doc_id IS NULL
 		GROUP BY d.id
@@ -664,6 +676,22 @@ func (s *Store) Search(opts SearchOptions) (*SearchResult, error) {
 		}
 	}
 
+	// 4. Opt-in Layer-2 Semantic Vector Search (RRF fusion with lexical Dual-FTS5)
+	useSemantic := opts.Semantic || (s.Config != nil && s.Config.Semantic.Enabled)
+	if useSemantic && strings.TrimSpace(opts.Query) != "" {
+		semHits, semNote := s.semanticSearch(opts.Query, opts, filterSQL, filterArgs)
+		res.SemanticNote = semNote
+		for idx, sh := range semHits {
+			c, ok := cands[sh.sectionID]
+			if !ok {
+				c = &secCandidate{sectionID: sh.sectionID, docID: sh.docID, bodyText: sh.body}
+				cands[sh.sectionID] = c
+			}
+			// Weight semantic rank via RRF + subtle cosine bonus
+			c.rrfScore += 1.25/(rrfK+float64(idx+1)) + float64(sh.sim)*0.008
+		}
+	}
+
 	if len(cands) == 0 {
 		return res, nil
 	}
@@ -684,7 +712,7 @@ func (s *Store) Search(opts SearchOptions) (*SearchResult, error) {
 			       s.slug, s.heading, s.start_line, s.end_line, s.own_tokens, s.subtree_tokens, s.latest_date,
 			       (SELECT COUNT(DISTINCT CASE WHEN sd.tier = 'active' AND sd.canonical_doc_id IS NULL THEN l.src_doc_id END)
 			        FROM links l LEFT JOIN documents sd ON sd.id = l.src_doc_id
-			        WHERE l.dst_doc_id = d.id AND l.resolved = 1),
+			        WHERE l.dst_doc_id = d.id AND l.resolved = 1 AND l.kind != 'mention'),
 			       COALESCE((SELECT m.value FROM doc_meta m WHERE m.doc_id = d.id AND m.key = 'status' LIMIT 1), ''),
 			       COALESCE((SELECT m.value FROM doc_meta m WHERE m.doc_id = d.id AND m.key = 'type' LIMIT 1), '')
 			FROM sections s
@@ -792,7 +820,7 @@ func (s *Store) browseByFilters(res *SearchResult, opts SearchOptions, filterSQL
 		SELECT d.id, d.rel_path, d.title, d.est_tokens, d.tier, d.mtime_ns, d.summary,
 		       (SELECT COUNT(DISTINCT CASE WHEN sd.tier = 'active' AND sd.canonical_doc_id IS NULL THEN l.src_doc_id END)
 		        FROM links l LEFT JOIN documents sd ON sd.id = l.src_doc_id
-		        WHERE l.dst_doc_id = d.id AND l.resolved = 1),
+		        WHERE l.dst_doc_id = d.id AND l.resolved = 1 AND l.kind != 'mention'),
 		       COALESCE((SELECT m.value FROM doc_meta m WHERE m.doc_id = d.id AND m.key = 'status' LIMIT 1), ''),
 		       COALESCE((SELECT m.value FROM doc_meta m WHERE m.doc_id = d.id AND m.key = 'type' LIMIT 1), '')
 		FROM documents d
@@ -995,13 +1023,13 @@ func (s *Store) OutlineWithOptions(docRef string, opts OutlineOptions) (*Outline
 		trows.Close()
 	}
 
-	// Outgoing links grouped by section_ord
+	// Outgoing explicit links grouped by section_ord
 	secLinks := map[int][]string{}
 	lrows, err := s.DB.Query(`
 		SELECT l.src_section_ord, COALESCE(d.rel_path, l.raw_target), l.target_anchor
 		FROM links l
 		LEFT JOIN documents d ON d.id = l.dst_doc_id
-		WHERE l.src_doc_id = ?`, docID)
+		WHERE l.src_doc_id = ? AND l.kind != 'mention'`, docID)
 	if err == nil {
 		for lrows.Next() {
 			var ord int
@@ -1075,7 +1103,7 @@ func (s *Store) loadNewerBacklinks(docID int64, docMtimeNS int64, limit int) []N
 		       l.context_snippet
 		FROM links l
 		JOIN documents d ON d.id = l.src_doc_id
-		WHERE l.dst_doc_id = ? AND l.resolved = 1
+		WHERE l.dst_doc_id = ? AND l.resolved = 1 AND l.kind != 'mention'
 		  AND d.tier = 'active' AND d.canonical_doc_id IS NULL
 		  AND d.mtime_ns > ?
 		ORDER BY d.mtime_ns DESC
@@ -1477,14 +1505,14 @@ func (s *Store) Links(docRef string, hops int, includeArchive bool, limit int) (
 		return nil, err
 	}
 
-	// Outgoing links
+	// Outgoing explicit links
 	orows, err := s.DB.Query(`
 		SELECT l.raw_target, l.target_anchor, l.kind, l.resolved,
 		       COALESCE(d.rel_path, ''), COALESCE(d.est_tokens, 0), COALESCE(d.tier, ''),
 		       COALESCE((SELECT s.slug FROM sections s WHERE s.doc_id = l.src_doc_id AND s.ord = l.src_section_ord LIMIT 1), '')
 		FROM links l
 		LEFT JOIN documents d ON d.id = l.dst_doc_id
-		WHERE l.src_doc_id = ?
+		WHERE l.src_doc_id = ? AND l.kind != 'mention'
 		ORDER BY l.resolved DESC, d.rel_path ASC, l.raw_target ASC`, docID)
 	if err == nil {
 		seenOut := map[string]bool{}
@@ -1538,6 +1566,14 @@ func (s *Store) Links(docRef string, hops int, includeArchive bool, limit int) (
 		rep.Backlinks = allBacklinks
 	}
 	rep.Duplicates = s.loadDuplicatePaths(docID, contentHash)
+
+	// Implicit MENTIONS (unlinked docs connected by unambiguous title/alias)
+	mentionCap := limit
+	if mentionCap <= 0 || mentionCap > 10 {
+		mentionCap = 10
+	}
+	rep.MentionsOut = s.loadMentionsOut(docID, mentionCap)
+	rep.MentionedBy = s.loadMentionedBy(docID, mentionCap)
 
 	if hops >= 2 {
 		// 2-hop active neighbors (excluding self and 1-hop)
@@ -1779,7 +1815,7 @@ func (s *Store) loadBacklinks(docID int64, limit int, includeArchive bool) []Lin
 		FROM links l
 		JOIN documents d ON d.id = l.src_doc_id
 		LEFT JOIN sections s ON s.doc_id = l.src_doc_id AND s.ord = l.src_section_ord
-		WHERE l.dst_doc_id = ? AND l.resolved = 1 AND d.canonical_doc_id IS NULL `+tierCond+`
+		WHERE l.dst_doc_id = ? AND l.resolved = 1 AND l.kind != 'mention' AND d.canonical_doc_id IS NULL `+tierCond+`
 		ORDER BY (d.tier='active') DESC, d.mtime_ns DESC
 		LIMIT ?`, docID, limit)
 	if err != nil {
@@ -1796,6 +1832,55 @@ func (s *Store) loadBacklinks(docID int64, limit int, includeArchive bool) []Lin
 				continue
 			}
 			seen[key] = true
+			lr.Resolved = true
+			out = append(out, lr)
+		}
+	}
+	return out
+}
+
+func (s *Store) loadMentionsOut(docID int64, limit int) []LinkRef {
+	rows, err := s.DB.Query(`
+		SELECT d.rel_path, l.raw_target, d.est_tokens, d.tier
+		FROM links l
+		JOIN documents d ON d.id = l.dst_doc_id
+		WHERE l.src_doc_id = ? AND l.kind = 'mention' AND d.tier = 'active' AND d.canonical_doc_id IS NULL
+		ORDER BY d.mtime_ns DESC
+		LIMIT ?`, docID, limit)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []LinkRef
+	for rows.Next() {
+		var lr LinkRef
+		if err := rows.Scan(&lr.RelPath, &lr.Heading, &lr.EstTokens, &lr.Tier); err == nil {
+			lr.Kind = "mention"
+			lr.Resolved = true
+			out = append(out, lr)
+		}
+	}
+	return out
+}
+
+func (s *Store) loadMentionedBy(docID int64, limit int) []LinkRef {
+	rows, err := s.DB.Query(`
+		SELECT d.rel_path, COALESCE(s.slug, ''), l.raw_target, d.est_tokens, d.tier
+		FROM links l
+		JOIN documents d ON d.id = l.src_doc_id
+		LEFT JOIN sections s ON s.doc_id = l.src_doc_id AND s.ord = l.src_section_ord
+		WHERE l.dst_doc_id = ? AND l.kind = 'mention' AND d.tier = 'active' AND d.canonical_doc_id IS NULL
+		ORDER BY d.mtime_ns DESC
+		LIMIT ?`, docID, limit)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []LinkRef
+	for rows.Next() {
+		var lr LinkRef
+		if err := rows.Scan(&lr.RelPath, &lr.SectionSlug, &lr.Heading, &lr.EstTokens, &lr.Tier); err == nil {
+			lr.Kind = "mention"
 			lr.Resolved = true
 			out = append(out, lr)
 		}

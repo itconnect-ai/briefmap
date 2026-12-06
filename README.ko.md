@@ -3,7 +3,8 @@
 > **읽기 전에 먼저 보는 간결한 지도.** 아무 로컬 문서 폴더에 바로 실행해, 다중 AI 에이전트의 컨텍스트 토큰 소비를 **90% 이상** 줄여주는 제로-설정 문서 구조 그래프 · 실시간 파일 워처 · 네이티브 MCP 서버/CLI
 
 [![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
-[![Release](https://img.shields.io/badge/Version-v0.2.1-blue)](#로드맵)
+[![Release](https://img.shields.io/badge/Version-v0.3.0-blue)](#로드맵)
+[![CI](https://github.com/itconnect-ai/briefmap/actions/workflows/ci.yml/badge.svg)](https://github.com/itconnect-ai/briefmap/actions/workflows/ci.yml)
 [![Zero CGO](https://img.shields.io/badge/Dependencies-Single%20Static%20Binary-2ea44f)](#설치)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%26%20HTTP-purple)](#mcp-서버-연동)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -52,6 +53,11 @@
   - `briefmap daemon start|stop|status`: 크로스플랫폼 백그라운드 파일 워처(`fsnotify` + 디바운스)가 모든 실시간 수정을 섹션 단위 리비전으로 자동 추적.
   - `briefmap mcp`: `stdio`(내장 워처 포함) 및 로컬 Streamable HTTP(`--http 127.0.0.1:7742`)로 8개 MCP 도구(`briefmap_*`) 제공.
   - `briefmap patch` / `briefmap_patch`: `section_hash` 기반 낙관적 잠금으로 다중 봇 동시 편집 충돌 없이 안전하게 `replace`/`append`.
+- **암묵적 엔티티 그래프 (`MENTIONS`) & 프로젝트 설정 (v0.3)**:
+  - `[[위키링크]]`가 없는 문서도 명확한 문서 제목 및 Frontmatter `aliases`를 Aho-Corasick으로 초고속 매칭(LLM 호출 0회)해 `briefmap links`의 별도 `MENTIONS` 영역에 연결합니다.
+  - 선택적 `.briefmap.toml`(`briefmap init`)으로 팀별 `ignore_dirs`, `archive_dirs`, `extra_exts`, 시맨틱 설정을 공유할 수 있으며 기본은 제로-설정입니다.
+- **Opt-in Layer-2 시맨틱 하이브리드 검색 (v0.3)**:
+  - 평소에는 제로-모델 코어로 초경량 동작하며, 유의어/추상 질의("인증" ↔ "로그인/패스키")가 필요할 때만 `briefmap embed`(로컬 **Ollama** `bge-m3` / `nomic-embed-text` 또는 **OpenAI 호환 API**) 후 `search --semantic`으로 코사인 유사도 + Dual-FTS5 RRF 융합 검색을 수행합니다.
 - **폴더 비오염 저장소**: 인덱스·데몬 상태는 프로젝트 폴더 밖 OS 캐시(`%LOCALAPPDATA%\briefmap\` / `~/.cache/briefmap/`)에 저장되어 Git 오염과 Obsidian Sync·Dropbox·OneDrive 동기화 충돌을 방지합니다.
 
 ---
@@ -84,13 +90,23 @@ go run ./bench --dir /path/to/your/docs --query "검색어"
 
 ## 설치
 
-### 방법 1: Go로 바로 설치 (`Go 1.22+`, CGO 불필요)
+### 방법 1: GitHub Releases 사전 빌드 바이너리 (Go 불필요)
+
+[GitHub Releases](https://github.com/itconnect-ai/briefmap/releases)에서 Windows / macOS / Linux 단일 실행 파일을 바로 내려받아 사용하세요.
+
+### 방법 2: Go로 바로 설치 (`Go 1.22+`, CGO 불필요)
 
 ```bash
 go install github.com/itconnect-ai/briefmap/cmd/briefmap@latest
 ```
 
-### 방법 2: 소스에서 빌드
+### 방법 3: 무설치 `npx` 래퍼 (Node 18+)
+
+```bash
+npx -y @itconnect-ai/briefmap map --dir /path/to/docs
+```
+
+### 방법 4: 소스에서 빌드
 
 ```bash
 git clone https://github.com/itconnect-ai/briefmap.git
@@ -125,6 +141,11 @@ briefmap patch "logs/updates.md#records" --dir /path/to/docs --expected-hash 274
 # 7. 실시간 섹션 변경 추적을 위한 백그라운드 파일 워처 데몬 시작
 briefmap daemon start --dir /path/to/docs
 briefmap changes --dir /path/to/docs --since 2
+
+# 8. 선택 기능: .briefmap.toml 생성 또는 로컬 Ollama 기반 시맨틱 하이브리드 검색
+briefmap init --dir /path/to/docs
+briefmap embed --dir /path/to/docs --provider ollama --model bge-m3
+briefmap search "로그인 인증 정책" --dir /path/to/docs --semantic
 ```
 
 ---
@@ -172,9 +193,11 @@ briefmap usage --dir /path/to/docs
 | 명령 | 역할 | 주요 옵션 |
 | :--- | :--- | :--- |
 | `index` | 워크스페이스 인덱스 생성 및 증분 갱신 | `--force`, `--local-index` |
-| `audit` | 토큰 분포, 아카이브/중복 낭비, 초대형 섹션, 링크 상태 진단 | `--top 10` |
+| `init` | 선택적 `.briefmap.toml` 프로젝트 설정 파일 템플릿 생성 | `--force` |
+| `embed` | Opt-in Layer-2 섹션 증분 임베딩 (로컬 Ollama / OpenAI 호환 API) | `--provider`, `--endpoint`, `--model`, `--batch 32`, `--limit N` |
+| `audit` | 토큰 분포, 아카이브/중복 낭비, 암묵적 멘션, 임베딩 현황 진단 | `--top 10` |
 | `map` | 활성 폴더, 백링크 허브 문서, 최근 수정 문서 요약 지도 | `--folders 12`, `--hubs 10`, `--recent 8` |
-| `search <검색어>` | Dual FTS5(한/영) + 인라인 연산자(`mod:>=YYYY-MM-DD`) & 메타 필터 | `--where k=v`, `--after`, `--before`, `--sort relevance\|recent`, `--since-days N`, `--budget 600` |
+| `search <검색어>` | Dual FTS5(한/영) + 인라인 연산자 + Opt-in `--semantic` RRF | `--where k=v`, `--after`, `--before`, `--sort`, `--semantic`, `--budget 600` |
 | `outline <문서>` | Frontmatter, `META_DRIFT`, 자동 압축 목차(`sec_date`), `NEWER_REFS` | `--tail N`, `--limit N`, `--all` |
 | `read <대상>` | 토큰 상한 강제 섹션/라인 리더 (`문서#슬러그`) | `--max-tokens 800`, `--tail`, `--tail-lines N`, `--around <line>`, `--cursor N`, `--shallow` |
 | `patch <대상>` | `section_hash` 기반 충돌 방지 섹션 수정/추가 | `--expected-hash <h>`, `--append`, `--content <text>`, `--file <path>` |
@@ -191,7 +214,7 @@ briefmap usage --dir /path/to/docs
 
 - [x] **v0.1**: 결정론적 파서, Dual FTS5(한/영), 아카이브·중복 격리, 점진 탐색 CLI, 사용량 텔레메트리, 벤치마크 하네스.
 - [x] **v0.2**: `read --tail` 및 `outline --tail`, 신선도·`active/draft` 랭킹 + `NEWER_REFS` 경고, `git diff` 섹션 감지, 백그라운드 파일 워처 데몬, 네이티브 MCP 서버(`stdio` + HTTP), `section_hash` 안전 섹션 `patch`.
-- [ ] **v0.3**: 문서 제목/별칭 기반 암묵적 엔티티 그래프(`MENTIONS`), Opt-in 시맨틱 임베딩 플러그인(Layer 2 RRF), `brew` / `winget` / `scoop` / `npx` 자동 바이너리 릴리즈.
+- [x] **v0.3**: 문서 제목/별칭 기반 암묵적 엔티티 그래프(`MENTIONS`), 선택적 `.briefmap.toml` 설정, Opt-in Layer-2 시맨틱 임베딩 & RRF 하이브리드 검색(Ollama + OpenAI 호환 API), GitHub Actions CI + GoReleaser 크로스플랫폼 자동 릴리즈 + `npx` 래퍼 패키지.
 
 ---
 

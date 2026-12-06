@@ -1,0 +1,57 @@
+version: 2
+
+project_name: briefmap
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: briefmap
+    main: ./cmd/briefmap
+    binary: briefmap
+    env:
+      - CGO_ENABLED=0
+    ldflags:
+      - -s -w -X main.Version={{.Version}}
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    name_template: "briefmap_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - README.ko.md
+      - LICENSE
+
+checksum:
+  name_template: "checksums.txt"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^chore:"
+      - "^test:"
+  groups:
+    - title: Features
+      regexp: "^feat"
+      order: 0
+    - title: Performance & Fixes
+      regexp: "^(fix|perf)"
+      order: 1
+    - title: Other
+      order: 999
