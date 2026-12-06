@@ -5,7 +5,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/itconnect-ai/briefmap.git",
+    "url": "git+https://github.com/itconnect-ai/briefmap.git",
     "directory": "npm"
   },
   "homepage": "https://github.com/itconnect-ai/briefmap#readme",
