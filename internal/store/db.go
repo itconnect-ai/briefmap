@@ -14,7 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const SchemaVersion = "1"
+const SchemaVersion = "2"
 
 // OpenOptions configures where and how the index database is stored.
 type OpenOptions struct {
@@ -185,6 +185,8 @@ func (s *Store) initSchema() error {
 			own_tokens INTEGER NOT NULL,
 			subtree_tokens INTEGER NOT NULL,
 			section_hash TEXT NOT NULL,
+			latest_date TEXT NOT NULL DEFAULT '',
+			entry_count INTEGER NOT NULL DEFAULT 0,
 			UNIQUE(doc_id, slug)
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_sections_doc ON sections(doc_id, ord)`,
@@ -197,6 +199,7 @@ func (s *Store) initSchema() error {
 			raw_target TEXT NOT NULL,
 			target_anchor TEXT NOT NULL DEFAULT '',
 			kind TEXT NOT NULL,
+			context_snippet TEXT NOT NULL DEFAULT '',
 			dst_doc_id INTEGER REFERENCES documents(id) ON DELETE SET NULL,
 			resolved INTEGER NOT NULL DEFAULT 0
 		)`,

@@ -3,7 +3,7 @@
 > **읽기 전에 먼저 보는 간결한 지도.** 아무 로컬 문서 폴더에 바로 실행해, 다중 AI 에이전트의 컨텍스트 토큰 소비를 **90% 이상** 줄여주는 제로-설정 문서 구조 그래프 · 실시간 파일 워처 · 네이티브 MCP 서버/CLI
 
 [![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
-[![Release](https://img.shields.io/badge/Version-v0.2.0-blue)](#로드맵)
+[![Release](https://img.shields.io/badge/Version-v0.2.1-blue)](#로드맵)
 [![Zero CGO](https://img.shields.io/badge/Dependencies-Single%20Static%20Binary-2ea44f)](#설치)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%26%20HTTP-purple)](#mcp-서버-연동)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -42,10 +42,12 @@
 - **앱 비종속 독립형 프로그램**: 일반 프로젝트 `docs/`, 마크다운·텍스트 폴더, Obsidian 볼트(`[[위키링크]]`, `![[임베드]]`, YAML Frontmatter, `#태그`)를 앱 실행이나 플러그인 없이 바로 지원합니다.
 - **결정론적 구조 그래프 (Zero-LLM / Zero-Model)**: 디렉토리 계층, 헤딩 트리, Frontmatter 메타데이터, 링크, 태그를 밀리초 단위로 파싱해 SQLite WAL에 저장합니다. 헤딩이 없는 문서는 자동 가상 청킹하고, 초대형 JSON/CSV는 프리뷰만 색인합니다.
 - **영어 + 한국어/CJK 네이티브 검색**: SQLite FTS5 `unicode61`(영어 단어·접두어 BM25) + `trigram`(한국어 복합명사·조사 매칭) + 2글자 한국어 폴백을 RRF로 결합하고, 활성 백링크 권위도·최신성·`active`/`draft` 상태 가중치를 반영합니다.
-- **누적 로그 & 신선도 지능 (v0.2)**:
-  - `read --tail`: 섹션/문서의 **끝부분(최신 항목)**부터 `--max-tokens`만큼 역방향으로 읽고 `--cursor`로 거꾸로 탐색.
-  - `outline --tail N`: 긴 로그 문서의 최신 N개 섹션만 표시 + 더 최신 활성 문서가 참조 중일 때 `NEWER_REFS` 경고 표시.
-  - `changes`: 워처가 기록한 정확한 섹션 변경분(`revision:`)을 우선 표시하고, Git 저장소는 `git diff` 라인 매핑(`git:`), 그 외에는 최신 하단 헤딩과 `latest:#slug`를 노출.
+- **누적 로그 & 신선도 지능 (v0.2.x)**:
+  - **매칭 줄 직행 점프**: 초대형 섹션에서 `search`가 정확한 매칭 줄(`hit:L584`)을 표시하고, `read --around 584`로 커서 노가다 없이 해당 줄 앞뒤만 1회 호출로 로딩.
+  - **인라인 쿼리 연산자**: 검색어 안에 `mod:>=2026-12-01`, `after:`, `before:`, `status:`, `type:`, `tag:`, `dir:`, `sort:recent`를 바로 사용 가능.
+  - **섹션별 날짜 & 불일치 경고**: 각 섹션 내부 최신 날짜(`sec_date`)를 자동 추출하고, Frontmatter `updated`와 실제 수정일 괴리 시 `META_DRIFT` 경고, `NEWER_REFS`에 링크 문맥 스니펫과 `[중단/대체/변경]` 신호 표시.
+  - **자동 압축 목차 & 꼬리 읽기**: 25개 초과 섹션 문서는 `outline`이 앞 8개 + 뒤 12개로 자동 압축하고 로그 항목 수(`~N entries`)를 노출; `read --tail` 및 `--tail-lines N`으로 최신 기록부터 읽기.
+  - **투명한 명령별 텔레메트리**: `briefmap usage`가 명령별 절감률 표를 출력하고 `map`/`audit`를 기준선 합산에서 제외해 정직한 절감률을 집계.
 - **백그라운드 파일 워처 데몬 & 네이티브 MCP 서버 (v0.2)**:
   - `briefmap daemon start|stop|status`: 크로스플랫폼 백그라운드 파일 워처(`fsnotify` + 디바운스)가 모든 실시간 수정을 섹션 단위 리비전으로 자동 추적.
   - `briefmap mcp`: `stdio`(내장 워처 포함) 및 로컬 Streamable HTTP(`--http 127.0.0.1:7742`)로 8개 MCP 도구(`briefmap_*`) 제공.
@@ -172,9 +174,9 @@ briefmap usage --dir /path/to/docs
 | `index` | 워크스페이스 인덱스 생성 및 증분 갱신 | `--force`, `--local-index` |
 | `audit` | 토큰 분포, 아카이브/중복 낭비, 초대형 섹션, 링크 상태 진단 | `--top 10` |
 | `map` | 활성 폴더, 백링크 허브 문서, 최근 수정 문서 요약 지도 | `--folders 12`, `--hubs 10`, `--recent 8` |
-| `search <검색어>` | Dual FTS5(한/영) + 메타데이터 필터 + 신선도 랭킹 검색 | `--where k=v`, `--tag t`, `--sort relevance\|recent`, `--since-days N`, `--budget 600` |
-| `outline <문서>` | Frontmatter, 섹션별 `est_tokens`, `NEWER_REFS` 경고, 백링크 | `--tail N`, `--limit N` |
-| `read <대상>` | 토큰 상한 강제 섹션/라인 리더 (`문서#슬러그`) | `--max-tokens 800`, `--tail`, `--cursor N`, `--shallow`, `--lines start:end` |
+| `search <검색어>` | Dual FTS5(한/영) + 인라인 연산자(`mod:>=YYYY-MM-DD`) & 메타 필터 | `--where k=v`, `--after`, `--before`, `--sort relevance\|recent`, `--since-days N`, `--budget 600` |
+| `outline <문서>` | Frontmatter, `META_DRIFT`, 자동 압축 목차(`sec_date`), `NEWER_REFS` | `--tail N`, `--limit N`, `--all` |
+| `read <대상>` | 토큰 상한 강제 섹션/라인 리더 (`문서#슬러그`) | `--max-tokens 800`, `--tail`, `--tail-lines N`, `--around <line>`, `--cursor N`, `--shallow` |
 | `patch <대상>` | `section_hash` 기반 충돌 방지 섹션 수정/추가 | `--expected-hash <h>`, `--append`, `--content <text>`, `--file <path>` |
 | `links <문서>` | 정방향 링크, 깨진 링크, 활성 백링크, 2-홉 연관 문서 | `--hops 1\|2`, `--limit 15`, `--include-archive` |
 | `changes` | 리비전 델타(`--since`), Git 변경 섹션, 또는 최근 수정 파일 | `--since <rev>`, `--since-hours 24`, `--limit 30` |

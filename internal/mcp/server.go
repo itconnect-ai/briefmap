@@ -266,7 +266,7 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 			return err.Error(), true
 		}
 		out := format.RenderMap(rep, mode)
-		s.logCall("map", "", out, rep.ActiveTokens, start)
+		s.logCall("map", "", out, 0, start)
 		return out, false
 
 	case "briefmap_changes":
@@ -274,7 +274,7 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 		rep, err := s.Store.Changes(
 			int64(intArg(args, "since_rev", 0)),
 			intArg(args, "since_hours", 24),
-			intArg(args, "limit", 25),
+			intArg(args, "limit", 15),
 			boolArg(args, "include_archive", false),
 		)
 		if err != nil {
@@ -294,8 +294,11 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 		where := mapStrArg(args, "where")
 		tag := strArg(args, "tag", "")
 		dirPref := strArg(args, "dir_prefix", "")
-		if query == "" && len(where) == 0 && tag == "" && dirPref == "" {
-			return "provide query or at least one filter (where, tag, dir_prefix)", true
+		after := strArg(args, "after", "")
+		before := strArg(args, "before", "")
+		sinceDays := intArg(args, "since_days", 0)
+		if query == "" && len(where) == 0 && tag == "" && dirPref == "" && after == "" && before == "" && sinceDays <= 0 {
+			return "provide query or at least one filter (where, tag, dir_prefix, after, before, since_days)", true
 		}
 		res, err := s.Store.Search(store.SearchOptions{
 			Query:          query,
@@ -305,7 +308,9 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 			IncludeArchive: boolArg(args, "include_archive", false),
 			IncludeDups:    boolArg(args, "include_dups", false),
 			Sort:           strArg(args, "sort", "relevance"),
-			SinceDays:      intArg(args, "since_days", 0),
+			SinceDays:      sinceDays,
+			AfterDate:      after,
+			BeforeDate:     before,
 			Limit:          intArg(args, "limit", 10),
 			BudgetTokens:   intArg(args, "budget", 600),
 		})
@@ -325,6 +330,7 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 		rep, err := s.Store.OutlineWithOptions(doc, store.OutlineOptions{
 			Tail:  intArg(args, "tail", 0),
 			Limit: intArg(args, "limit", 0),
+			All:   boolArg(args, "all", false),
 		})
 		if err != nil {
 			return err.Error(), true
@@ -340,12 +346,14 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 			return "missing required argument: target (e.g. 'path/to/doc.md#slug')", true
 		}
 		res, err := s.Store.Read(target, store.ReadOptions{
-			MaxTokens: intArg(args, "max_tokens", 800),
-			Cursor:    intArg(args, "cursor", 0),
-			Tail:      boolArg(args, "tail", false),
-			Shallow:   boolArg(args, "shallow", false),
-			StartLine: intArg(args, "start_line", 0),
-			EndLine:   intArg(args, "end_line", 0),
+			MaxTokens:  intArg(args, "max_tokens", 800),
+			Cursor:     intArg(args, "cursor", 0),
+			Tail:       boolArg(args, "tail", false),
+			TailLines:  intArg(args, "tail_lines", 0),
+			AroundLine: intArg(args, "around_line", 0),
+			Shallow:    boolArg(args, "shallow", false),
+			StartLine:  intArg(args, "start_line", 0),
+			EndLine:    intArg(args, "end_line", 0),
 		})
 		if err != nil {
 			return err.Error(), true
@@ -375,7 +383,7 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 			return err.Error(), true
 		}
 		out := format.RenderAudit(rep, mode)
-		s.logCall("audit", "", out, rep.ActiveTokens, start)
+		s.logCall("audit", "", out, 0, start)
 		return out, false
 
 	case "briefmap_patch":
@@ -438,12 +446,14 @@ func toolDefinitions() []toolSpec {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"query":           map[string]any{"type": "string", "description": "Search query (optional when using filters)"},
+					"query":           map[string]any{"type": "string", "description": "Search query; supports inline operators like mod:>=2026-12-01, after:YYYY-MM-DD, status:active"},
 					"where":           map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "YAML frontmatter key/value filters, e.g. {\"status\":\"active\"}"},
 					"tag":             map[string]any{"type": "string"},
 					"dir_prefix":      map[string]any{"type": "string"},
 					"sort":            map[string]any{"type": "string", "enum": []string{"relevance", "recent"}},
 					"since_days":      map[string]any{"type": "integer", "description": "Only docs modified within last N days"},
+					"after":           map[string]any{"type": "string", "description": "Only docs modified on/after YYYY-MM-DD"},
+					"before":          map[string]any{"type": "string", "description": "Only docs modified on/before YYYY-MM-DD"},
 					"limit":           map[string]any{"type": "integer", "description": "Max hits (default 10)"},
 					"budget":          map[string]any{"type": "integer", "description": "Token budget cap (default 600)"},
 					"include_archive": map[string]any{"type": "boolean"},
@@ -461,6 +471,7 @@ func toolDefinitions() []toolSpec {
 					"doc":    map[string]any{"type": "string", "description": "Relative document path or filename stem"},
 					"tail":   map[string]any{"type": "integer", "description": "Show only the last N sections (ideal for chronological logs)"},
 					"limit":  map[string]any{"type": "integer", "description": "Show only the first N sections"},
+					"all":    map[string]any{"type": "boolean", "description": "Show all sections without compact middle elision"},
 					"format": map[string]any{"type": "string", "enum": []string{"agent", "json"}},
 				},
 			},
@@ -472,10 +483,12 @@ func toolDefinitions() []toolSpec {
 				"type":     "object",
 				"required": []string{"target"},
 				"properties": map[string]any{
-					"target":     map[string]any{"type": "string", "description": "Document or section anchor, e.g. 'specs/auth.md#token-refresh'"},
-					"max_tokens": map[string]any{"type": "integer", "description": "Strict token ceiling (default 800)"},
-					"tail":       map[string]any{"type": "boolean", "description": "Read from the bottom/end of the section or file"},
-					"cursor":     map[string]any{"type": "integer", "description": "1-based line cursor to continue reading"},
+					"target":      map[string]any{"type": "string", "description": "Document or section anchor, e.g. 'specs/auth.md#token-refresh'"},
+					"max_tokens":  map[string]any{"type": "integer", "description": "Strict token ceiling (default 800)"},
+					"tail":        map[string]any{"type": "boolean", "description": "Read from the bottom/end of the section or file"},
+					"tail_lines":  map[string]any{"type": "integer", "description": "Read up to last N lines (implies tail:true)"},
+					"around_line": map[string]any{"type": "integer", "description": "Jump straight to 1-based hit line (e.g. from search hit:L584) and read surrounding context"},
+					"cursor":      map[string]any{"type": "integer", "description": "1-based line cursor to continue reading"},
 					"shallow":    map[string]any{"type": "boolean", "description": "Read only direct section body without child headings"},
 					"start_line": map[string]any{"type": "integer"},
 					"end_line":   map[string]any{"type": "integer"},

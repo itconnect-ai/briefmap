@@ -194,4 +194,22 @@ Refresh token rotation policy with 15-minute expiry.
 	if pres.NewHash == pres.OldHash || pres.Rev <= stats3.Rev {
 		t.Fatalf("expected updated hash and rev, got %+v", pres)
 	}
+
+	// 11. Inline query operator mod:>=future must exclude older docs cleanly
+	futureRes, err := st.Search(SearchOptions{Query: "인증 mod:>=2099-01-01"})
+	if err != nil {
+		t.Fatalf("inline date filter search: %v", err)
+	}
+	if len(futureRes.Hits) != 0 {
+		t.Fatalf("expected 0 hits for future mod:>=2099-01-01, got %d", len(futureRes.Hits))
+	}
+
+	// 12. Jump-to-hit reading via --around line inside giant section
+	rdAround, err := st.Read("team/auth.md", ReadOptions{AroundLine: 60, MaxTokens: 250})
+	if err != nil {
+		t.Fatalf("read around line: %v", err)
+	}
+	if rdAround.StartLine > 60 || rdAround.EndLine < 60 || rdAround.Slug != "대용량-로그" {
+		t.Fatalf("expected window around L60 inside 대용량-로그, got L%d-%d slug=%q", rdAround.StartLine, rdAround.EndLine, rdAround.Slug)
+	}
 }

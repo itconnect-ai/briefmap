@@ -176,8 +176,15 @@ func RenderSearch(res *store.SearchResult, mode string) string {
 		if h.Modified != "" {
 			modStr = " | mod:" + h.Modified
 		}
-		fmt.Fprintf(&b, "%d. %s [L%d-%d%s | sec:%dtok / doc:%dtok | bl:%d | s:%.2f]%s\n",
-			i+1, ref, h.StartLine, h.EndLine, modStr, h.SubtreeTokens, h.DocTokens, h.Backlinks, h.Score, meta)
+		if h.SectionDate != "" && h.SectionDate != h.Modified {
+			modStr += " | sec_date:" + h.SectionDate
+		}
+		hitStr := ""
+		if h.MatchLine > 0 && h.SubtreeTokens > 1000 && h.MatchLine > h.StartLine {
+			hitStr = fmt.Sprintf(" | hit:L%d", h.MatchLine)
+		}
+		fmt.Fprintf(&b, "%d. %s [L%d-%d%s%s | sec:%dtok / doc:%dtok | bl:%d | s:%.2f]%s\n",
+			i+1, ref, h.StartLine, h.EndLine, hitStr, modStr, h.SubtreeTokens, h.DocTokens, h.Backlinks, h.Score, meta)
 		if h.Heading != "" && h.Heading != h.Title {
 			fmt.Fprintf(&b, "   H: %s\n", h.Heading)
 		}
@@ -198,17 +205,20 @@ func RenderOutline(rep *store.OutlineReport, mode string) string {
 	if rep.Title != "" {
 		fmt.Fprintf(&b, "TITLE: %s\n", rep.Title)
 	}
+	if rep.MetaDrift != "" {
+		fmt.Fprintf(&b, "META_DRIFT: %s\n", rep.MetaDrift)
+	}
 	if len(rep.Meta) > 0 {
 		priorityKeys := []string{"status", "type", "kind", "owner", "updated", "created", "source", "related", "supersedes"}
 		var parts []string
 		used := map[string]bool{}
 		for _, k := range priorityKeys {
 			if v, ok := rep.Meta[k]; ok {
-				parts = append(parts, k+"="+v)
+				parts = append(parts, k+"="+tokens.TruncateRunes(v, 90))
 				used[k] = true
 			}
 		}
-		// Include up to 4 additional keys sorted
+		// Include up to 3 additional keys sorted
 		var rest []string
 		for k := range rep.Meta {
 			if !used[k] && k != "title" && k != "tags" && k != "summary" && k != "description" {
@@ -217,10 +227,10 @@ func RenderOutline(rep *store.OutlineReport, mode string) string {
 		}
 		sort.Strings(rest)
 		for i, k := range rest {
-			if i >= 4 {
+			if i >= 3 {
 				break
 			}
-			parts = append(parts, k+"="+rep.Meta[k])
+			parts = append(parts, k+"="+tokens.TruncateRunes(rep.Meta[k], 60))
 		}
 		if len(parts) > 0 {
 			fmt.Fprintf(&b, "META: %s\n", strings.Join(parts, " | "))
@@ -234,11 +244,14 @@ func RenderOutline(rep *store.OutlineReport, mode string) string {
 	}
 
 	if rep.TotalSections > len(rep.Sections) {
-		fmt.Fprintf(&b, "OUTLINE (%s %d of %d sections — pass --tail N or --limit 0):\n", rep.SectionsMode, len(rep.Sections), rep.TotalSections)
+		fmt.Fprintf(&b, "OUTLINE (%s %d of %d sections — pass --tail N or --all):\n", rep.SectionsMode, len(rep.Sections), rep.TotalSections)
 	} else {
 		b.WriteString("OUTLINE:\n")
 	}
-	for _, s := range rep.Sections {
+	for idx, s := range rep.Sections {
+		if rep.OmittedCount > 0 && idx == rep.OmittedAt {
+			fmt.Fprintf(&b, "  ... (%d middle sections omitted — pass --all or --tail N) ...\n", rep.OmittedCount)
+		}
 		indent := ""
 		prefix := "·"
 		if s.Level > 0 {
@@ -249,25 +262,39 @@ func RenderOutline(rep *store.OutlineReport, mode string) string {
 		if s.OwnTokens != s.SubtreeTokens {
 			tokInfo = fmt.Sprintf("own:%d / sub:%d tok", s.OwnTokens, s.SubtreeTokens)
 		}
-		fmt.Fprintf(&b, "  %s%s %s  [#%s | L%d-%d | %s]\n",
-			indent, prefix, s.Heading, s.Slug, s.StartLine, s.EndLine, tokInfo)
+		extraMeta := ""
+		if s.LatestDate != "" {
+			extraMeta += " | date:" + s.LatestDate
+		}
+		if s.EntryCount >= 10 && s.OwnTokens >= 1500 {
+			extraMeta += fmt.Sprintf(" | ~%d entries (use --tail)", s.EntryCount)
+		}
+		fmt.Fprintf(&b, "  %s%s %s  [#%s | L%d-%d | %s%s]\n",
+			indent, prefix, s.Heading, s.Slug, s.StartLine, s.EndLine, tokInfo, extraMeta)
 		if len(s.OutLinks) > 0 {
 			shown := s.OutLinks
 			extra := ""
-			if len(shown) > 4 {
-				extra = fmt.Sprintf(" (+%d more)", len(shown)-4)
-				shown = shown[:4]
+			if len(shown) > 3 {
+				extra = fmt.Sprintf(" (+%d more)", len(shown)-3)
+				shown = shown[:3]
 			}
 			fmt.Fprintf(&b, "  %s  -> %s%s\n", indent, strings.Join(shown, ", "), extra)
 		}
 	}
 
 	if len(rep.NewerRefs) > 0 {
-		parts := make([]string, 0, len(rep.NewerRefs))
+		b.WriteString("NEWER_REFS (check if policy changed):\n")
 		for _, nr := range rep.NewerRefs {
-			parts = append(parts, fmt.Sprintf("%s (%s)", nr.RelPath, nr.Modified))
+			sig := ""
+			if nr.Signal != "" {
+				sig = " [" + nr.Signal + "]"
+			}
+			ctx := ""
+			if nr.Context != "" {
+				ctx = fmt.Sprintf(" — %q", tokens.TruncateRunes(nr.Context, 72))
+			}
+			fmt.Fprintf(&b, "  ! %s (%s)%s%s\n", nr.RelPath, nr.Modified, sig, ctx)
 		}
-		fmt.Fprintf(&b, "NEWER_REFS (check if policy changed): %s\n", strings.Join(parts, ", "))
 	}
 
 	if len(rep.Backlinks) > 0 {
@@ -307,7 +334,9 @@ func RenderRead(res *store.ReadResult, mode string) string {
 		pct = float64(res.TokensSaved) * 100 / float64(res.DocTotalTokens)
 	}
 	modeTag := ""
-	if res.Tail {
+	if res.AroundLine > 0 {
+		modeTag = fmt.Sprintf(" | around:L%d", res.AroundLine)
+	} else if res.Tail {
 		modeTag = " | tail"
 	}
 	fmt.Fprintf(&b, "READ: %s [L%d-%d of L%d%s | rev:%d | hash:%s | returned:%d tok / doc:%d tok (saved %.1f%%)]\n",
@@ -320,7 +349,16 @@ func RenderRead(res *store.ReadResult, mode string) string {
 	}
 	b.WriteString("---\n")
 	if res.Truncated {
-		if res.Tail && res.PrevCursor > 0 {
+		if res.AroundLine > 0 {
+			var hints []string
+			if res.PrevCursor > 0 {
+				hints = append(hints, fmt.Sprintf("earlier: --tail --cursor %d", res.PrevCursor))
+			}
+			if res.NextCursor > 0 {
+				hints = append(hints, fmt.Sprintf("later: --cursor %d", res.NextCursor))
+			}
+			fmt.Fprintf(&b, "WINDOW (around L%d): ~%s other tok in doc (%s)\n", res.AroundLine, fmtInt(res.TokensRemaining), strings.Join(hints, " | "))
+		} else if res.Tail && res.PrevCursor > 0 {
 			fmt.Fprintf(&b, "TRUNCATED (tail): ~%s earlier tok above. Walk backward: briefmap read %q --tail --cursor %d\n",
 				fmtInt(res.TokensRemaining), ref, res.PrevCursor)
 		} else if res.NextCursor > 0 {
@@ -422,7 +460,11 @@ func RenderChanges(rep *store.ChangesReport, mode string) string {
 			} else if it.TotalSections > 4 {
 				srcPrefix = fmt.Sprintf("%dsec:", it.TotalSections)
 			}
-			hdg = " [" + srcPrefix + strings.Join(it.ChangedHeadings, ", ") + "]"
+			shortH := make([]string, 0, len(it.ChangedHeadings))
+			for _, h := range it.ChangedHeadings {
+				shortH = append(shortH, tokens.TruncateRunes(h, 48))
+			}
+			hdg = " [" + srcPrefix + strings.Join(shortH, ", ") + "]"
 		}
 		tailTip := ""
 		if it.EstTokens > 4000 && it.LatestSlug != "" {
@@ -456,19 +498,30 @@ func RenderUsage(sum *telemetry.Summary, mode string) string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "USAGE TELEMETRY: %s\n", sum.LogPath)
-	fmt.Fprintf(&b, "CALLS: %d | returned: %s tok | baseline: %s tok | saved: %s tok (%.1f%%)\n",
-		sum.TotalCalls, fmtInt(sum.TotalReturnedTokens), fmtInt(sum.TotalBaselineTokens), fmtInt(sum.TotalSavedTokens), sum.OverallSavingsPct)
-	if len(sum.ByCommand) > 0 {
+	docCalls := sum.TotalCalls - sum.OverviewCalls
+	fmt.Fprintf(&b, "DOC QUERIES (%d calls): returned=%s tok | baseline=%s tok | saved=%s tok (%.1f%%)\n",
+		docCalls, fmtInt(sum.TotalReturnedTokens), fmtInt(sum.TotalBaselineTokens), fmtInt(sum.TotalSavedTokens), sum.OverallSavingsPct)
+	if sum.OverviewCalls > 0 {
+		fmt.Fprintf(&b, "OVERVIEW    (%d calls: map/audit): returned=%s tok (excluded from baseline savings)\n",
+			sum.OverviewCalls, fmtInt(sum.OverviewReturned))
+	}
+	if len(sum.CommandBreakdown) > 0 {
+		b.WriteString("\nBY COMMAND:\n")
 		var keys []string
-		for k := range sum.ByCommand {
+		for k := range sum.CommandBreakdown {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		parts := make([]string, 0, len(keys))
 		for _, k := range keys {
-			parts = append(parts, fmt.Sprintf("%s=%d", k, sum.ByCommand[k]))
+			cs := sum.CommandBreakdown[k]
+			if cs.BaselineTokens > 0 {
+				fmt.Fprintf(&b, "  %-12s %3d calls | ret:%8s tok (avg %4d) | base:%10s tok | saved:%5.1f%%\n",
+					k, cs.Calls, fmtInt(cs.ReturnedTokens), cs.AvgReturned, fmtInt(cs.BaselineTokens), cs.SavingsPct)
+			} else {
+				fmt.Fprintf(&b, "  %-12s %3d calls | ret:%8s tok (avg %4d) | overview\n",
+					k, cs.Calls, fmtInt(cs.ReturnedTokens), cs.AvgReturned)
+			}
 		}
-		fmt.Fprintf(&b, "BY CMD: %s\n", strings.Join(parts, ", "))
 	}
 	return b.String()
 }

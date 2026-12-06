@@ -546,10 +546,10 @@ func upsertParsedDoc(tx *sql.Tx, file diskFile, doc *parser.ParsedDoc, rev int64
 		res, err := tx.Exec(`
 			INSERT INTO sections(
 				doc_id, ord, parent_ord, slug, heading, level,
-				start_line, body_end_line, end_line, own_tokens, subtree_tokens, section_hash
-			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				start_line, body_end_line, end_line, own_tokens, subtree_tokens, section_hash, latest_date, entry_count
+			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			existingID, sec.Ord, sec.ParentOrd, sec.Slug, sec.Heading, sec.Level,
-			sec.StartLine, sec.BodyEndLine, sec.EndLine, sec.OwnTokens, sec.SubtreeTokens, sec.SectionHash,
+			sec.StartLine, sec.BodyEndLine, sec.EndLine, sec.OwnTokens, sec.SubtreeTokens, sec.SectionHash, sec.LatestDate, sec.EntryCount,
 		)
 		if err != nil {
 			return 0, err
@@ -570,8 +570,8 @@ func upsertParsedDoc(tx *sql.Tx, file diskFile, doc *parser.ParsedDoc, rev int64
 
 	// Insert outgoing links
 	for _, l := range doc.Links {
-		if _, err := tx.Exec(`INSERT INTO links(src_doc_id, src_section_ord, raw_target, target_anchor, kind) VALUES(?, ?, ?, ?, ?)`,
-			existingID, l.SectionOrd, l.RawTarget, l.TargetAnchor, l.Kind); err != nil {
+		if _, err := tx.Exec(`INSERT INTO links(src_doc_id, src_section_ord, raw_target, target_anchor, kind, context_snippet) VALUES(?, ?, ?, ?, ?, ?)`,
+			existingID, l.SectionOrd, l.RawTarget, l.TargetAnchor, l.Kind, l.Context); err != nil {
 			return 0, err
 		}
 	}

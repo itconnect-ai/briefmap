@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/itconnect-ai/briefmap/internal/tokens"
@@ -46,6 +47,8 @@ type Section struct {
 	OwnTokens     int
 	SubtreeTokens int
 	SectionHash   string
+	LatestDate    string // Newest explicit YYYY-MM-DD (or YYYY-MM) found inside this section
+	EntryCount    int    // Count of bullet/numbered/table log entries inside OwnBody
 }
 
 // Link represents an outgoing reference from a document/section.
@@ -54,6 +57,7 @@ type Link struct {
 	RawTarget    string
 	TargetAnchor string
 	Kind         string // "wikilink", "embed", "mdlink", "frontmatter"
+	Context      string // Compact line snippet around the link for staleness/impact hints
 }
 
 // Tag represents an inline or frontmatter tag.
@@ -94,6 +98,9 @@ var (
 	reMDDecor     = regexp.MustCompile(`(\*\*|__|~~|\*|_)`)
 	reInlineURL   = regexp.MustCompile(`https?://\S+`)
 	reRelMDInMeta = regexp.MustCompile(`[^\s"']+\.md(?:#[^\s"']+)?`)
+	reISODate     = regexp.MustCompile(`(20[1-3]\d)[-./](0?[1-9]|1[0-2])[-./](0?[1-9]|[12]\d|3[01])(?:\b|[^\d])`)
+	reReqMonth    = regexp.MustCompile(`(?i)\bR-(2[0-9])(0[1-9]|1[0-2])-\d+\b`)
+	reNumBullet   = regexp.MustCompile(`^\d+\.\s+`)
 )
 
 // Parse extracts structural sections, frontmatter, links, tags, and token metrics.
@@ -378,9 +385,12 @@ func parseMarkdown(doc *ParsedDoc, stem string, lines []string) {
 		}
 	}
 
-	// 4. Extract links & inline tags per section (ignoring fenced code & inline code)
+	// 4. Extract links, tags, section dates, and log entry counts per section
 	for i := range doc.Sections {
-		extractSectionLinksAndTags(doc, i, doc.Sections[i].OwnBody)
+		sec := &doc.Sections[i]
+		sec.LatestDate = extractLatestDate(sec.Heading + "\n" + sec.OwnBody)
+		sec.EntryCount = countLogEntries(sec.OwnBody)
+		extractSectionLinksAndTags(doc, i, sec.OwnBody)
 	}
 
 	// 5. Extract summary if not set by frontmatter
@@ -447,6 +457,7 @@ func parseFrontmatter(doc *ParsedDoc, fmText string) {
 }
 
 func extractFrontmatterLinks(doc *ParsedDoc, key, v string) {
+	ctx := cleanLinkContext(key + ": " + v)
 	foundWiki := false
 	for _, m := range reWikiLink.FindAllStringSubmatch(v, -1) {
 		target := strings.TrimSpace(m[2])
@@ -457,6 +468,7 @@ func extractFrontmatterLinks(doc *ParsedDoc, key, v string) {
 				RawTarget:    target,
 				TargetAnchor: anchor,
 				Kind:         "frontmatter",
+				Context:      ctx,
 			})
 			foundWiki = true
 		}
@@ -477,6 +489,7 @@ func extractFrontmatterLinks(doc *ParsedDoc, key, v string) {
 					RawTarget:    target,
 					TargetAnchor: anchor,
 					Kind:         "frontmatter",
+					Context:      ctx,
 				})
 			}
 		}
@@ -596,6 +609,7 @@ func extractSectionLinksAndTags(doc *ParsedDoc, secOrd int, body string) {
 		cleaned := reInlineCode.ReplaceAllString(line, " ")
 
 		// Wikilinks and embeds
+		lineCtx := cleanLinkContext(line)
 		for _, m := range reWikiLink.FindAllStringSubmatch(cleaned, -1) {
 			kind := "wikilink"
 			if m[1] == "!" {
@@ -609,6 +623,7 @@ func extractSectionLinksAndTags(doc *ParsedDoc, secOrd int, body string) {
 					RawTarget:    target,
 					TargetAnchor: anchor,
 					Kind:         kind,
+					Context:      lineCtx,
 				})
 			}
 		}
@@ -640,6 +655,7 @@ func extractSectionLinksAndTags(doc *ParsedDoc, secOrd int, body string) {
 					RawTarget:    target,
 					TargetAnchor: anchor,
 					Kind:         kind,
+					Context:      lineCtx,
 				})
 			}
 		}
@@ -797,6 +813,56 @@ func Slugify(s string) string {
 func shortHash(s string) string {
 	h := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(h[:8])
+}
+
+func extractLatestDate(s string) string {
+	today := time.Now().Format("2006-01-02")
+	best := ""
+	for _, m := range reISODate.FindAllStringSubmatch(s, -1) {
+		y, mo, d := m[1], m[2], m[3]
+		if len(mo) == 1 {
+			mo = "0" + mo
+		}
+		if len(d) == 1 {
+			d = "0" + d
+		}
+		cand := y + "-" + mo + "-" + d
+		if cand <= today && cand > best {
+			best = cand
+		}
+	}
+	if best != "" {
+		return best
+	}
+	todayMonth := today[:7]
+	for _, m := range reReqMonth.FindAllStringSubmatch(s, -1) {
+		cand := "20" + m[1] + "-" + m[2]
+		if cand <= todayMonth && cand > best {
+			best = cand
+		}
+	}
+	return best
+}
+
+func countLogEntries(body string) int {
+	cnt := 0
+	for _, line := range strings.Split(body, "\n") {
+		trim := strings.TrimSpace(line)
+		if trim == "" || strings.HasPrefix(trim, "#") || strings.HasPrefix(trim, "|---") || strings.HasPrefix(trim, "| ---") {
+			continue
+		}
+		if strings.HasPrefix(trim, "- ") || strings.HasPrefix(trim, "* ") || strings.HasPrefix(trim, "+ ") ||
+			reNumBullet.MatchString(trim) || (strings.HasPrefix(trim, "|") && strings.Count(trim, "|") >= 2) {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+func cleanLinkContext(line string) string {
+	s := strings.Join(strings.Fields(strings.TrimSpace(line)), " ")
+	s = reMDDecor.ReplaceAllString(s, "")
+	return tokens.TruncateRunes(s, 96)
 }
 
 func itoa(n int) string {

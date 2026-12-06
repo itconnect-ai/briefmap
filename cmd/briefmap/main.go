@@ -21,7 +21,7 @@ import (
 	"github.com/itconnect-ai/briefmap/internal/watcher"
 )
 
-const Version = "0.2.0"
+const Version = "0.2.1"
 
 type commonFlags struct {
 	dir        string
@@ -246,7 +246,7 @@ func cmdAudit(args []string) error {
 	}
 	out := format.RenderAudit(rep, cf.formatMode)
 	fmt.Print(out)
-	maybeLogUsage(st, cf, "audit", "", out, rep.ActiveTokens, start)
+	maybeLogUsage(st, cf, "audit", "", out, 0, start)
 	return nil
 }
 
@@ -273,7 +273,7 @@ func cmdMap(args []string) error {
 	}
 	out := format.RenderMap(rep, cf.formatMode)
 	fmt.Print(out)
-	maybeLogUsage(st, cf, "map", "", out, rep.ActiveTokens, start)
+	maybeLogUsage(st, cf, "map", "", out, 0, start)
 	return nil
 }
 
@@ -282,7 +282,7 @@ func cmdSearch(args []string) error {
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
 	var cf commonFlags
 	var whereFlags multiStringFlag
-	var tag, dirPrefix, sortBy string
+	var tag, dirPrefix, sortBy, afterDate, beforeDate string
 	var includeArchive, includeDups bool
 	var limit, budget, sinceDays int
 	registerCommonFlags(fs, &cf)
@@ -291,6 +291,8 @@ func cmdSearch(args []string) error {
 	fs.StringVar(&dirPrefix, "dir-prefix", "", "Filter by relative directory prefix")
 	fs.StringVar(&sortBy, "sort", "relevance", "Sort order: relevance or recent")
 	fs.IntVar(&sinceDays, "since-days", 0, "Only include documents modified within last N days")
+	fs.StringVar(&afterDate, "after", "", "Only include documents modified on/after YYYY-MM-DD")
+	fs.StringVar(&beforeDate, "before", "", "Only include documents modified on/before YYYY-MM-DD")
 	fs.BoolVar(&includeArchive, "include-archive", false, "Include archived/backup documents")
 	fs.BoolVar(&includeDups, "include-dups", false, "Include exact duplicate copies")
 	fs.IntVar(&limit, "limit", 10, "Max hits to return")
@@ -306,8 +308,8 @@ func cmdSearch(args []string) error {
 			whereMap[strings.TrimSpace(k)] = strings.TrimSpace(v)
 		}
 	}
-	if query == "" && len(whereMap) == 0 && tag == "" && dirPrefix == "" && sinceDays <= 0 {
-		return fmt.Errorf("provide a search query or at least one filter (--where, --tag, --dir-prefix, --since-days)")
+	if query == "" && len(whereMap) == 0 && tag == "" && dirPrefix == "" && sinceDays <= 0 && afterDate == "" && beforeDate == "" {
+		return fmt.Errorf("provide a search query or at least one filter (--where, --tag, --dir-prefix, --since-days, --after, --before)")
 	}
 
 	st, _, err := openAndSync(cf, false)
@@ -325,6 +327,8 @@ func cmdSearch(args []string) error {
 		IncludeDups:    includeDups,
 		Sort:           sortBy,
 		SinceDays:      sinceDays,
+		AfterDate:      afterDate,
+		BeforeDate:     beforeDate,
 		Limit:          limit,
 		BudgetTokens:   budget,
 	})
@@ -342,14 +346,16 @@ func cmdOutline(args []string) error {
 	fs := flag.NewFlagSet("outline", flag.ContinueOnError)
 	var cf commonFlags
 	var tailN, limitN int
+	var showAll bool
 	registerCommonFlags(fs, &cf)
 	fs.IntVar(&tailN, "tail", 0, "Show only the last N sections (ideal for chronological logs)")
-	fs.IntVar(&limitN, "limit", 0, "Show only the first N sections (0 = all)")
+	fs.IntVar(&limitN, "limit", 0, "Show only the first N sections")
+	fs.BoolVar(&showAll, "all", false, "Show all sections without compact middle elision")
 	if err := fs.Parse(reorderArgs(fs, args)); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: briefmap outline <doc> [--tail N]")
+		return fmt.Errorf("usage: briefmap outline <doc> [--tail N] [--all]")
 	}
 	target := strings.Join(fs.Args(), " ")
 	st, _, err := openAndSync(cf, false)
@@ -357,7 +363,7 @@ func cmdOutline(args []string) error {
 		return err
 	}
 	defer st.Close()
-	rep, err := st.OutlineWithOptions(target, store.OutlineOptions{Tail: tailN, Limit: limitN})
+	rep, err := st.OutlineWithOptions(target, store.OutlineOptions{Tail: tailN, Limit: limitN, All: showAll})
 	if err != nil {
 		return err
 	}
@@ -371,20 +377,22 @@ func cmdRead(args []string) error {
 	start := time.Now()
 	fs := flag.NewFlagSet("read", flag.ContinueOnError)
 	var cf commonFlags
-	var maxTok, cursor int
+	var maxTok, cursor, aroundLine, tailLines int
 	var tail, shallow bool
 	var linesSpec string
 	registerCommonFlags(fs, &cf)
 	fs.IntVar(&maxTok, "max-tokens", 800, "Maximum tokens to return")
 	fs.IntVar(&cursor, "cursor", 0, "Resume from 1-based line number")
 	fs.BoolVar(&tail, "tail", false, "Read from the bottom/end of the section or file (ideal for logs)")
+	fs.IntVar(&tailLines, "tail-lines", 0, "Read up to last N lines (implies --tail, bounded by --max-tokens)")
+	fs.IntVar(&aroundLine, "around", 0, "Jump directly to 1-based line number (e.g. hit:L584) and read surrounding context")
 	fs.BoolVar(&shallow, "shallow", false, "Read only section direct body without child subsections")
 	fs.StringVar(&linesSpec, "lines", "", "Explicit line slice start:end (e.g. 20:80)")
 	if err := fs.Parse(reorderArgs(fs, args)); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: briefmap read <doc[#slug]> [--max-tokens 800] [--tail] [--cursor N]")
+		return fmt.Errorf("usage: briefmap read <doc[#slug]> [--max-tokens 800] [--tail] [--around N] [--cursor N]")
 	}
 	target := strings.Join(fs.Args(), " ")
 
@@ -411,12 +419,14 @@ func cmdRead(args []string) error {
 	}
 	defer st.Close()
 	res, err := st.Read(target, store.ReadOptions{
-		MaxTokens: maxTok,
-		Cursor:    cursor,
-		Tail:      tail,
-		Shallow:   shallow,
-		StartLine: startLine,
-		EndLine:   endLine,
+		MaxTokens:  maxTok,
+		Cursor:     cursor,
+		Tail:       tail,
+		TailLines:  tailLines,
+		AroundLine: aroundLine,
+		Shallow:    shallow,
+		StartLine:  startLine,
+		EndLine:    endLine,
 	})
 	if err != nil {
 		return err
@@ -530,7 +540,7 @@ func cmdChanges(args []string) error {
 	registerCommonFlags(fs, &cf)
 	fs.Int64Var(&sinceRev, "since", 0, "Show revisions strictly after this revision number")
 	fs.IntVar(&sinceHours, "since-hours", 24, "Show files modified within the last N hours (when --since is 0)")
-	fs.IntVar(&limit, "limit", 30, "Max items to return")
+	fs.IntVar(&limit, "limit", 15, "Max items to return")
 	fs.BoolVar(&includeArchive, "include-archive", false, "Include archived files")
 	if err := fs.Parse(reorderArgs(fs, args)); err != nil {
 		return err

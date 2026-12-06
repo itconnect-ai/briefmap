@@ -3,7 +3,7 @@
 > **A brief map before reading.** Zero-config, deterministic document graph, real-time file watcher, and native MCP server/CLI that cuts AI agent context token usage by **90%+** on any local folder.
 
 [![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
-[![Release](https://img.shields.io/badge/Version-v0.2.0-blue)](#roadmap)
+[![Release](https://img.shields.io/badge/Version-v0.2.1-blue)](#roadmap)
 [![Zero CGO](https://img.shields.io/badge/Dependencies-Single%20Static%20Binary-2ea44f)](#installation)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%26%20HTTP-purple)](#mcp-server-setup)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -42,10 +42,12 @@ When humans and multiple AI agents collaborate inside a shared folder of Markdow
 - **Standalone & App-Agnostic**: Works on any project `docs/` folder, plain Markdown/text directory, or Obsidian vault (`[[wikilinks]]`, `![[embeds]]`, YAML frontmatter, `#tags`). No Obsidian plugin required.
 - **Deterministic Structural Graph (Zero LLM at Index Time)**: Parses directory trees, heading hierarchies, frontmatter facets, links, and tags into SQLite WAL in milliseconds. Automatically chunks headingless files and truncates giant raw JSON/CSV datasets to previews.
 - **Bilingual English + CJK/Korean Search Out of the Box**: Combines SQLite FTS5 `unicode61` (English word/prefix BM25) + `trigram` (Korean/CJK compound nouns & substrings) + 2-character CJK fallback, fused via RRF with backlink authority, recency, and `active` vs. `draft` status weighting.
-- **Chronological Log & Freshness Intelligence (v0.2)**:
-  - `read --tail` reads the **latest entries** from the end of a section/file with `--cursor` backward pagination.
-  - `outline --tail N` exposes the newest headings of long ledgers, plus `NEWER_REFS` warnings when newer active docs link to an older spec/draft.
-  - `changes` reports exact section diffs from the background watcher (`revision:`), falls back to `git diff` hunk-to-section mapping (`git:`), or surfaces head+tail headings with `latest:#slug`.
+- **Chronological Log & Freshness Intelligence (v0.2.x)**:
+  - **Hit-Line Jumping**: `search` pinpoints the exact matched line (`hit:L584`) inside giant sections, and `read --around 584` jumps straight to surrounding context—zero cursor scrolling through 50k-token logs.
+  - **Inline Query Operators**: Supports `mod:>=YYYY-MM-DD`, `after:`, `before:`, `status:`, `type:`, `tag:`, `dir:`, `sort:recent` directly inside search queries.
+  - **Section-Level Dates & Drift Warnings**: Extracts `sec_date` per section, flags `META_DRIFT` when frontmatter `updated` lags disk `mtime`, and attaches link context snippets + change signals (`중단`/`대체`/`superseded`) to `NEWER_REFS`.
+  - **Compact Outlines & Tail Reading**: `outline` automatically summarizes >25-section docs (head 8 + tail 12) with log entry counts; `read --tail` and `--tail-lines N` read the newest entries first.
+  - **Honest Per-Command Telemetry**: `briefmap usage` breaks down token savings per command and excludes overview commands (`map`/`audit`) from distorting baseline totals.
 - **Background Watcher Daemon & Native MCP Server (v0.2)**:
   - `briefmap daemon start|stop|status` runs a lightweight detached cross-platform file watcher (`fsnotify` + debounced incremental sync) recording exact section-level revisions in real time.
   - `briefmap mcp` exposes 8 Progressive Disclosure tools (`briefmap_*`) over `stdio` (with an embedded watcher) or Streamable HTTP (`--http 127.0.0.1:7742`).
@@ -174,9 +176,9 @@ briefmap usage --dir /path/to/docs
 | `index` | Build or incrementally sync the workspace index | `--force`, `--local-index` |
 | `audit` | Diagnose corpus tokens, archive/duplicate waste, oversized sections | `--top 10` |
 | `map` | Compact workspace map (folders, backlink hubs, recent docs) | `--folders 12`, `--hubs 10`, `--recent 8` |
-| `search <q>` | Hybrid bilingual search + frontmatter facet & freshness filtering | `--where k=v`, `--tag t`, `--dir-prefix p`, `--sort relevance\|recent`, `--since-days N`, `--budget 600` |
-| `outline <doc>` | Frontmatter, heading tree with `est_tokens`, `NEWER_REFS`, backlinks | `--tail N`, `--limit N` |
-| `read <target>` | Token-capped section/slice reader (`doc#slug`) | `--max-tokens 800`, `--tail`, `--cursor N`, `--shallow`, `--lines start:end` |
+| `search <q>` | Hybrid bilingual search + inline operators (`mod:>=YYYY-MM-DD`) & facets | `--where k=v`, `--after`, `--before`, `--sort relevance\|recent`, `--since-days N`, `--budget 600` |
+| `outline <doc>` | Frontmatter, `META_DRIFT`, compact heading tree with `sec_date`, `NEWER_REFS` | `--tail N`, `--limit N`, `--all` |
+| `read <target>` | Token-capped section/slice reader (`doc#slug`) | `--max-tokens 800`, `--tail`, `--tail-lines N`, `--around <line>`, `--cursor N`, `--shallow` |
 | `patch <target>` | Optimistic-lock section `replace` or `append` | `--expected-hash <h>`, `--append`, `--content <text>`, `--file <path>` |
 | `links <doc>` | Outgoing links, unresolved links, active backlinks, 2-hop graph | `--hops 1\|2`, `--limit 15`, `--include-archive` |
 | `changes` | Revision diffs (`--since`), git-diff sections, or recent files | `--since <rev>`, `--since-hours 24`, `--limit 30` |
