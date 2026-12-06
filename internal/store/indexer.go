@@ -233,6 +233,21 @@ func (s *Store) Sync(force bool) (*SyncStats, error) {
 
 	needGraphRebuild := false
 
+	if force {
+		// Full force rebuild: clearing FTS tables in bulk avoids per-document FTS deletes
+		if _, err := tx.Exec(`DELETE FROM fts_word`); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`DELETE FROM fts_trigram`); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`DELETE FROM documents`); err != nil {
+			return nil, err
+		}
+		existing = map[string]existingDoc{}
+		deleted = nil
+	}
+
 	// Deletions
 	for _, ex := range deleted {
 		if err := deleteDocData(tx, ex.id); err != nil {
@@ -398,10 +413,10 @@ func (s *Store) loadExistingDocs() (map[string]existingDoc, error) {
 }
 
 func deleteDocData(tx *sql.Tx, docID int64) error {
-	if _, err := tx.Exec(`DELETE FROM fts_word WHERE doc_id = ?`, docID); err != nil {
+	if _, err := tx.Exec(`DELETE FROM fts_word WHERE rowid IN (SELECT id FROM sections WHERE doc_id = ?)`, docID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM fts_trigram WHERE doc_id = ?`, docID); err != nil {
+	if _, err := tx.Exec(`DELETE FROM fts_trigram WHERE rowid IN (SELECT id FROM sections WHERE doc_id = ?)`, docID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM documents WHERE id = ?`, docID); err != nil {
@@ -483,11 +498,11 @@ func upsertParsedDoc(tx *sql.Tx, file diskFile, doc *parser.ParsedDoc, rev int64
 	var existingID int64
 	err := tx.QueryRow(`SELECT id FROM documents WHERE rel_path = ?`, file.relPath).Scan(&existingID)
 	if err == nil {
-		// Clean dependent child tables & FTS entries before re-inserting
-		if _, err := tx.Exec(`DELETE FROM fts_word WHERE doc_id = ?`, existingID); err != nil {
+		// Clean dependent child tables & FTS entries via indexed B-tree rowid before re-inserting
+		if _, err := tx.Exec(`DELETE FROM fts_word WHERE rowid IN (SELECT id FROM sections WHERE doc_id = ?)`, existingID); err != nil {
 			return 0, err
 		}
-		if _, err := tx.Exec(`DELETE FROM fts_trigram WHERE doc_id = ?`, existingID); err != nil {
+		if _, err := tx.Exec(`DELETE FROM fts_trigram WHERE rowid IN (SELECT id FROM sections WHERE doc_id = ?)`, existingID); err != nil {
 			return 0, err
 		}
 		if _, err := tx.Exec(`DELETE FROM doc_meta WHERE doc_id = ?`, existingID); err != nil {
@@ -558,12 +573,12 @@ func upsertParsedDoc(tx *sql.Tx, file diskFile, doc *parser.ParsedDoc, rev int64
 		if err != nil {
 			return 0, err
 		}
-		if _, err := tx.Exec(`INSERT INTO fts_word(section_id, doc_id, title, heading, body) VALUES(?, ?, ?, ?, ?)`,
-			secID, existingID, doc.Title, sec.Heading, sec.OwnBody); err != nil {
+		if _, err := tx.Exec(`INSERT INTO fts_word(rowid, section_id, doc_id, title, heading, body) VALUES(?, ?, ?, ?, ?, ?)`,
+			secID, secID, existingID, doc.Title, sec.Heading, sec.OwnBody); err != nil {
 			return 0, err
 		}
-		if _, err := tx.Exec(`INSERT INTO fts_trigram(section_id, doc_id, title, heading, body) VALUES(?, ?, ?, ?, ?)`,
-			secID, existingID, doc.Title, sec.Heading, sec.OwnBody); err != nil {
+		if _, err := tx.Exec(`INSERT INTO fts_trigram(rowid, section_id, doc_id, title, heading, body) VALUES(?, ?, ?, ?, ?, ?)`,
+			secID, secID, existingID, doc.Title, sec.Heading, sec.OwnBody); err != nil {
 			return 0, err
 		}
 	}

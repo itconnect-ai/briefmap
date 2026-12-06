@@ -14,7 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const SchemaVersion = "2"
+const SchemaVersion = "3"
 
 // OpenOptions configures where and how the index database is stored.
 type OpenOptions struct {
@@ -126,11 +126,17 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) initSchema() error {
+	// Fast read-only check first: when schema_version already matches, perform ZERO writes
+	// on Open() so concurrent CLI/MCP readers never contend for a write lock in SQLite WAL mode.
+	var curVer string
+	if err := s.DB.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVer); err == nil && curVer == SchemaVersion {
+		return nil
+	}
+
 	if _, err := s.DB.Exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
 		return fmt.Errorf("create meta table: %w", err)
 	}
 
-	var curVer string
 	err := s.DB.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVer)
 	if err == nil && curVer != SchemaVersion {
 		if err := s.dropDataTables(); err != nil {

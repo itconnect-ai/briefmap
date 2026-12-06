@@ -212,4 +212,23 @@ Refresh token rotation policy with 15-minute expiry.
 	if rdAround.StartLine > 60 || rdAround.EndLine < 60 || rdAround.Slug != "대용량-로그" {
 		t.Fatalf("expected window around L60 inside 대용량-로그, got L%d-%d slug=%q", rdAround.StartLine, rdAround.EndLine, rdAround.Slug)
 	}
+
+	// 13. Force re-index must stay fast & preserve search/graph cleanly
+	fstats, err := st.Sync(true)
+	if err != nil {
+		t.Fatalf("force sync: %v", err)
+	}
+	if fstats.Added != 4 {
+		t.Fatalf("expected 4 docs on force rebuild, got %+v", fstats)
+	}
+
+	// 14. Second concurrent reader opening same WAL DB must succeed with zero writes
+	st2, err := Open(root, OpenOptions{ExplicitDB: dbPath})
+	if err != nil {
+		t.Fatalf("second concurrent open: %v", err)
+	}
+	defer st2.Close()
+	if _, err := st2.Outline("team/auth.md"); err != nil {
+		t.Fatalf("concurrent reader outline failed: %v", err)
+	}
 }
