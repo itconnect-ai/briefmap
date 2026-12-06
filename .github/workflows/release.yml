@@ -12,6 +12,8 @@ jobs:
   goreleaser:
     name: Build & Publish Cross-Platform Binaries
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -34,3 +36,37 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  npm-publish:
+    name: Publish npm Wrapper (OIDC Trusted Publishing)
+    needs: goreleaser
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (npm 11+ for OIDC Trusted Publishing)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        run: npm install -g npm@latest && npm --version
+
+      - name: Sync npm package version and docs from tag
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          VER="${RELEASE_VERSION#v}"
+          cp README.md npm/README.md
+          cp LICENSE npm/LICENSE
+          cd npm
+          npm version "$VER" --no-git-tag-version --allow-same-version
+
+      - name: Publish to npm via Trusted Publishing (OIDC + Provenance)
+        working-directory: npm
+        run: npm publish --provenance --access public
