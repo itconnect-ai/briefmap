@@ -1,8 +1,8 @@
 # briefmap
 
-> **읽기 전에 먼저 보는 간결한 지도.** 아무 로컬 문서 폴더에 바로 실행해, 다중 AI 에이전트의 컨텍스트 토큰 소비를 **90% 이상** 줄여주는 제로-설정 문서 구조 그래프 · 실시간 파일 워처 · 네이티브 MCP 서버/CLI
+> **문서 전체를 읽기 전에, 필요한 구간부터 찾습니다.** 마크다운·Obsidian 노트에서 유효한 결정을 찾고 필요한 구간만 읽는 AI 에이전트용 도구입니다.
 
-[![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.26.2%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![Release](https://img.shields.io/badge/Version-v0.3.0-blue)](#로드맵)
 [![CI](https://github.com/itconnect-ai/briefmap/actions/workflows/ci.yml/badge.svg)](https://github.com/itconnect-ai/briefmap/actions/workflows/ci.yml)
 [![Zero CGO](https://img.shields.io/badge/Dependencies-Single%20Static%20Binary-2ea44f)](#설치)
@@ -10,6 +10,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 [English](README.md) · [한국어](README.ko.md)
+
+[재현 데모](examples/context-demo/README.md)에서 합성 문서의 정본을 바꿔 다음 검색 결과를 확인하고, 같은 한·영 예제로 `rg`와 Briefmap을 비교할 수 있습니다.
 
 ---
 
@@ -22,18 +24,18 @@
 - **아카이브·초안 오염**: 보관함·백업·구버전 초안(`draft`)이 활성 정본(`active`)보다 상위에 노출되는 문제.
 - **무거운 RAG 한계**: 수 GB 로컬 임베딩 모델이나 인덱싱 시 LLM 호출 방식은 봇이 매일 수십 개 파일을 수정하는 실시간 환경에서 느리고 비쌉니다.
 
-**`briefmap`**은 **외부 API, 대용량 모델, 폴더 오염 없이** 아무 로컬 디렉토리를 토큰 효율적인 지식 워크스페이스로 바꿔줍니다.
+Briefmap은 지원하는 로컬 파일을 색인하고 필요한 구간만 가져옵니다. 기본 색인과 검색에는 모델이나 API 키가 필요하지 않습니다. 선택 기능인 의미 검색은 지정한 임베딩 제공자를 사용합니다.
 
 ```text
-[1] briefmap map / changes  ──▶ 활성 폴더·핵심 허브·변경 섹션 파악 (~250 tok)
+[1] briefmap map / changes  ──▶ 활성 폴더와 변경 구간 확인
          │
-[2] briefmap search "<q>"   ──▶ 한/영 Dual FTS5 + 메타 필터 + 수정일 (~300–600 tok)
+[2] briefmap search "<q>"   ──▶ 검색어와 문서 상태로 결과 좁히기
          │
-[3] briefmap outline <doc>  ──▶ Frontmatter + 목차 + 섹션별 토큰 + NEWER_REFS (~200 tok)
+[3] briefmap outline <doc>  ──▶ 제목과 구간별 추정 분량 확인
          │
-[4] briefmap read <doc#sec> ──▶ 필요한 섹션만 상한 내 로딩 (로그는 --tail) (~300–800 tok)
+[4] briefmap read <doc#sec> ──▶ 필요한 구간만 정한 분량 안에서 읽기
          │
-[5] briefmap links / patch  ──▶ 활성 백링크 영향도 점검 & 해시 검증 안전 편집 (~250 tok)
+[5] briefmap links / patch  ──▶ 편집 전 연결 문서와 구간 해시 확인
 ```
 
 ---
@@ -62,29 +64,11 @@
 
 ---
 
-## 실측 벤치마크 (실제 3,660개 문서 워크스페이스)
+## 데모에서 확인한 결과
 
-다중 AI 에이전트와 사람이 실제 협업 중인 한/영 혼용 워크스페이스(**3,660개 문서**, **약 1,300만 토큰**, 일 ~85건 수정)에서 측정한 결과입니다.
+한·영 합성 문서 16개로 질문 4개를 비교했습니다. 검색 경로에서 초안 폴더를 빼면 초안이 분리된 경우에는 충돌한 내용이 없지만, 정본과 같은 폴더에 초안을 두면 4건이 섞입니다. 문서 머리말을 먼저 확인한 `rg`와 Briefmap의 `status=active` 필터는 모두 예상 근거를 찾았고 충돌한 내용은 없었습니다. 반환한 텍스트는 각각 257토큰과 726토큰입니다(`cl100k_base`). 모델 입력, 답변 정확도, API 청구량은 측정하지 않았습니다.
 
-- **단일 정적 바이너리**: `~11 MB` (순수 Go, 외부 런타임·CGO 의존성 0개)
-- **실전 다중 봇 텔레메트리** (운영 봇 2종 실제 32회 호출 누적): **전체 기준 `789,832 tok` → 실제 전달 `28,390 tok` (`96.4%` 토큰 절감)**
-- **아카이브·백업 자동 격리**: 전체 토큰의 `41.8%`를 기본 검색에서 자동 제외
-- **증분 동기화 및 워처**: 무변경 확인 `~60–68 ms`, 백그라운드 데몬이 690+ 디렉토리 실시간 감시
-
-| 실전 다중 에이전트 시나리오 | 전체 파일 읽기 (Naive) | `briefmap` 점진 탐색 | 토큰 절감률 | 응답 지연 |
-| :--- | ---: | ---: | ---: | ---: |
-| 1. 세션 시작 현황 파악 (`map` + 48h `changes`) | 34,280 tok | 1,455 tok | **95.8%** | 26–33 ms |
-| 2. 키워드 탐색→목차→섹션 로딩 (`search`→`outline`→`read`) | 41,556 tok | 2,169 tok | **94.8%** | 39–55 ms |
-| 3. 초대형 로그 문서 점검 (`outline` + 600토큰 `--tail`) | 77,358 tok | 1,741 tok | **97.7%** | 4–5 ms |
-| 4. 허브 문서 수정 전 영향도 확인 (`links` + `outline`) | 13,789 tok | 4,709 tok | **65.8%** | 4–6 ms |
-| 5. 메타데이터 필터 트리아지 (`--where status=active` 10건) | 50,180 tok | 532 tok | **98.9%** | < 2 ms |
-| **합계 (5개 대표 작업 누적)** | **217,163 tok** | **10,606 tok** | **95.1%** | — |
-
-아래 명령으로 본인 폴더에서 직접 벤치마크를 재현할 수 있습니다.
-
-```bash
-go run ./bench --dir /path/to/your/docs --query "검색어"
-```
+별도의 합성 문서 3개에서는 정본 표시를 옮기자 다음 검색이 바뀐 문서를 찾았습니다. 정본 표시를 지우자 활성 검색 결과는 없었습니다. Briefmap은 사람이 붙인 문서 상태로 검색 범위를 좁히며, 어느 문서가 실제로 승인됐는지 대신 판단하지 않습니다. [두 검증을 직접 실행할 수 있습니다](examples/context-demo/README.md).
 
 ---
 
@@ -94,7 +78,7 @@ go run ./bench --dir /path/to/your/docs --query "검색어"
 
 [GitHub Releases](https://github.com/itconnect-ai/briefmap/releases)에서 Windows / macOS / Linux 단일 실행 파일을 바로 내려받아 사용하세요.
 
-### 방법 2: Go로 바로 설치 (`Go 1.22+`, CGO 불필요)
+### 방법 2: Go로 바로 설치 (`Go 1.26.2+`, CGO 불필요)
 
 ```bash
 go install github.com/itconnect-ai/briefmap/cmd/briefmap@latest

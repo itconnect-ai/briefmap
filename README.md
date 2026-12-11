@@ -1,8 +1,8 @@
 # briefmap
 
-> **A brief map before reading.** Zero-config, deterministic document graph, real-time file watcher, and native MCP server/CLI that cuts AI agent context token usage by **90%+** on any local folder.
+> **A brief map before reading.** Search local Markdown and Obsidian notes, check which decisions are active, and read the relevant section instead of the whole file. CLI and MCP server for AI agents.
 
-[![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.26.2%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![Release](https://img.shields.io/badge/Version-v0.3.0-blue)](#roadmap)
 [![CI](https://github.com/itconnect-ai/briefmap/actions/workflows/ci.yml/badge.svg)](https://github.com/itconnect-ai/briefmap/actions/workflows/ci.yml)
 [![Zero CGO](https://img.shields.io/badge/Dependencies-Single%20Static%20Binary-2ea44f)](#installation)
@@ -10,6 +10,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 [English](README.md) · [한국어](README.ko.md)
+
+[Try the demo](examples/context-demo/README.md): switch the active note in a folder of synthetic records, or compare `rg` and Briefmap on the same English and Korean notes.
 
 ---
 
@@ -22,18 +24,18 @@ When humans and multiple AI agents collaborate inside a shared folder of Markdow
 - **Archive & draft pollution**: Outdated backups, archived folders, and stale drafts crowd out active decisions.
 - **Heavy RAG friction**: Multi-GB local embedding models and LLM-based indexers stall or burn API budget when bots edit dozens of files daily.
 
-**`briefmap`** turns **any local directory** into a fast, token-budgeted knowledge workspace with **zero external APIs, zero embedding models, and zero folder pollution**.
+Briefmap indexes supported local files and retrieves smaller sections. Default search and indexing need no model or API key. Semantic search is optional and depends on the embedding provider you choose.
 
 ```text
-[1] briefmap map / changes  ──▶ Orient on active folders, hub docs & changed sections (~250 tok)
+[1] briefmap map / changes  ──▶ Find active folders and changed sections
          │
-[2] briefmap search "<q>"   ──▶ Dual FTS5 (EN + CJK) + YAML facets + mod dates (~300–600 tok)
+[2] briefmap search "<q>"   ──▶ Search text and filter for labelled active notes
          │
-[3] briefmap outline <doc>  ──▶ Frontmatter + headings + est_tokens + NEWER_REFS (~200 tok)
+[3] briefmap outline <doc>  ──▶ Inspect headings and estimated section size
          │
-[4] briefmap read <doc#sec> ──▶ Token-capped slice (--tail for logs, --cursor to walk) (~300–800 tok)
+[4] briefmap read <doc#sec> ──▶ Read the cited section under a token cap
          │
-[5] briefmap links / patch  ──▶ Active backlink impact & hash-verified safe section edits (~250 tok)
+[5] briefmap links / patch  ──▶ Check links and verify the section hash before edits
 ```
 
 ---
@@ -62,29 +64,11 @@ When humans and multiple AI agents collaborate inside a shared folder of Markdow
 
 ---
 
-## Measured Benchmark (Real 3,660-Document Workspace)
+## What the demo measures
 
-Measured on an active multi-agent + human collaborative workspace (**3,660 files**, **~13.0M total tokens**, mixed English & Korean, ~85 edits/day):
+On four questions over 16 synthetic English and Korean notes, a folder filter excluded all conflicting drafts when drafts lived in their own directory. With drafts and active notes mixed, that filter returned four conflicts. A header prefilter plus `rg` and Briefmap's built-in `status=active` filter both returned the expected evidence with no conflicts, at 257 and 726 output tokens, respectively (`cl100k_base`). This is retrieved text, not model input, answer accuracy, or billing.
 
-- **Single static binary**: `~11 MB` (pure Go, zero runtime/CGO dependencies)
-- **Live multi-bot telemetry** (32 real CLI calls across two production bots): **`789,832 tok` baseline → `28,390 tok` returned (`96.4%` token reduction)**
-- **Archive/backup hygiene**: `41.8%` of total tokens automatically separated from default search
-- **Incremental no-op sync**: `~60–68 ms` across 3,660 docs (4,800+ files on disk); background watcher covers 690+ directories with sub-second debounced sync
-
-| Realistic Multi-Agent Task | Naive Full-File Read | `briefmap` Progressive Flow | Token Reduction | Query Latency |
-| :--- | ---: | ---: | ---: | ---: |
-| 1. Session Orientation (`map` + 48h `changes`) | 34,280 tok | 1,455 tok | **95.8%** | 26–33 ms |
-| 2. Targeted Lookup (`search` → `outline` → `read`) | 41,556 tok | 2,169 tok | **94.8%** | 39–55 ms |
-| 3. Giant Log Inspection (`outline` + 600-tok `--tail`) | 77,358 tok | 1,741 tok | **97.7%** | 4–5 ms |
-| 4. Pre-Edit Impact Check (`links` + `outline` on hub doc) | 13,789 tok | 4,709 tok | **65.8%** | 4–6 ms |
-| 5. Facet Triage (`--where status=active` top 10) | 50,180 tok | 532 tok | **98.9%** | < 2 ms |
-| **TOTAL (5 tasks combined)** | **217,163 tok** | **10,606 tok** | **95.1%** | — |
-
-Verify the savings on your own folder in seconds:
-
-```bash
-go run ./bench --dir /path/to/your/docs --query "architecture"
-```
+In a separate three-note check, the next search selected the newly active note after the status changed. With the label removed, the active-only search returned nothing. Briefmap follows the labels a team supplies; it cannot determine approval on its own. [Run both checks](examples/context-demo/README.md).
 
 ---
 
@@ -94,7 +78,7 @@ go run ./bench --dir /path/to/your/docs --query "architecture"
 
 Download the single static binary for Windows, macOS, or Linux from [GitHub Releases](https://github.com/itconnect-ai/briefmap/releases).
 
-### Option 2: Install via Go (`Go 1.22+`, zero CGO)
+### Option 2: Install via Go (`Go 1.26.2+`, zero CGO)
 
 ```bash
 go install github.com/itconnect-ai/briefmap/cmd/briefmap@latest
